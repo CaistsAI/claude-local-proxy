@@ -1,6 +1,6 @@
 """
-Behavior instructions to make the model behave more like Claude.
-These are automatically prepended to the system prompt.
+Behavior instructions for local LLMs to work effectively as coding assistants.
+These are automatically appended to the system prompt.
 """
 
 BEHAVIOR_INSTRUCTIONS = """
@@ -74,7 +74,7 @@ BEHAVIOR_INSTRUCTIONS_SHORT = """
 </RULES>
 """
 
-# Claude-like behavior prompt - minimal, focuses on thinking style
+# Behavior prompt for local LLMs - minimal, focuses on thinking style
 CLAUDE_BEHAVIOR_PROMPT = """
 <assistant-behavior>
 CRITICAL RULES:
