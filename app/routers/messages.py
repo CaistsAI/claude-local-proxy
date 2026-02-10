@@ -528,10 +528,14 @@ async def stream_response(
                         elif param_value == "None":
                             params[param_name] = None
                         else:
-                            try:
-                                params[param_name] = json.loads(param_value)
-                            except json.JSONDecodeError:
+                            # Keep 'content' and 'file_path' as strings (for Write/Edit tools)
+                            if param_name in ("content", "file_path", "old_string", "new_string"):
                                 params[param_name] = param_value
+                            else:
+                                try:
+                                    params[param_name] = json.loads(param_value)
+                                except json.JSONDecodeError:
+                                    params[param_name] = param_value
 
                     tool_name, params = _fill_missing_tool_params(tool_name, params)
 

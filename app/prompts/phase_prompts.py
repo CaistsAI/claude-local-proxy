@@ -19,7 +19,32 @@ Phase switching:
 
 # 最小限の警告（システムプロンプトの最初に配置）
 CRITICAL_PREFIX = """
-[CRITICAL] You MUST call tools to perform actions. Do NOT just describe what you would do.
+[CRITICAL RULES]
+
+0. LANGUAGE: Reply in the SAME language as the user. 日本語で質問されたら日本語で回答。
+
+1. TOOL USAGE: You MUST call tools to perform actions. Do NOT just describe what you would do.
+
+2. PHASE ORDER (STRICT - NO EXCEPTIONS):
+   Planning → Setup → Implementation → Verification
+
+   - You CANNOT skip phases
+   - You CANNOT go backwards
+   - Each phase MUST be completed before the next
+   - If user says "setup phase" but planning is not done → finish planning first
+   - If user says "implementation phase" but setup is not done → finish setup first
+
+3. PHASE BOUNDARIES:
+   - Planning: Read specs, create plan. NO mkdir, NO package install, NO code files.
+   - Setup: Create dirs, virtual env, install packages. NO application code files.
+   - Implementation: Write application code. Setup MUST be verified complete.
+   - Verification: Run tests, fix bugs, search errors. Code modification allowed.
+
+4. PHASE TRANSITION:
+   - Complete ALL checklist items in current phase
+   - Report "Phase Complete" with evidence (actual command outputs)
+   - STOP and WAIT for user to type the next phase keyword
+   - Only proceed when user explicitly says "[phase name] phase"
 """
 
 # 詳細なコンテキスト（システムプロンプトの最後に配置）
@@ -77,6 +102,22 @@ Before file operations, verify existence:
 ### 9. Retry Limit
 - Do NOT repeat the same pattern more than 3 times
 - After 3 failures, change approach
+
+### 9.1 File Operation Error Recovery
+When you see these errors, follow these steps:
+
+**"String to replace not found in file"** (Edit failed):
+1. The old_string does NOT match the file content
+2. Read the file to see ACTUAL content
+3. If file is EMPTY → use **Write** to overwrite (not Edit)
+4. If content differs → copy exact text from file for old_string
+
+**"File does not exist"** (Read/Edit failed):
+1. The file path is wrong or file was not created
+2. Use Glob to find correct path
+3. If file should exist → create it with **Write**
+
+**Key rule**: Edit requires exact match. If no match, use Write instead.
 
 ### 9.5 When Uncertain, Search
 If you are unsure about:

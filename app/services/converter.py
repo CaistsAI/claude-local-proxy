@@ -223,6 +223,9 @@ Result:
     elif tool_name == "Write":
         file_path = tool_input.get("file_path", "")
         content = tool_input.get("content", "")
+        # Ensure content is a string before slicing
+        if not isinstance(content, str):
+            content = str(content)
         # Show first 500 chars of content to avoid huge messages
         content_preview = content[:500] + ("..." if len(content) > 500 else "")
         return f"""[FILE_WRITTEN]
@@ -915,10 +918,14 @@ def parse_tool_calls_from_response(response_content: str) -> list[dict] | None:
             for param_name, param_value in param_matches:
                 # Try to parse as JSON, otherwise keep as string
                 param_value = param_value.strip()
-                try:
-                    tool_input[param_name] = json.loads(param_value)
-                except json.JSONDecodeError:
+                # Keep 'content' and 'file_path' as strings (for Write tool)
+                if param_name in ("content", "file_path", "old_string", "new_string"):
                     tool_input[param_name] = param_value
+                else:
+                    try:
+                        tool_input[param_name] = json.loads(param_value)
+                    except json.JSONDecodeError:
+                        tool_input[param_name] = param_value
 
             tool_calls.append({
                 "id": f"toolu_{uuid.uuid4().hex[:24]}",
