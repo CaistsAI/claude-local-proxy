@@ -50,6 +50,7 @@ class VLLMClient:
         url = f"{self.base_url}/chat/completions"
         payload = request.model_dump(exclude_none=True)
         payload["stream"] = True
+        payload["stream_options"] = {"include_usage": True}
 
         logger.debug(f"Sending streaming request to vLLM: {url}")
 

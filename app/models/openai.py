@@ -43,6 +43,7 @@ class OpenAIChatRequest(BaseModel):
     frequency_penalty: float | None = None
     tools: list[OpenAITool] | None = None
     tool_choice: str | dict[str, Any] | None = None
+    chat_template_kwargs: dict[str, Any] | None = None
 
 
 class OpenAIChoice(BaseModel):

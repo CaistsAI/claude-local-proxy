@@ -10,6 +10,13 @@ from app.prompts.behavior_instructions import (
     DOCUMENTATION_ENGINEER_PROMPT,
     detect_documentation_mode,
 )
+from app.prompts.phase_prompts import (
+    COMMON_RULES,
+    detect_phase_from_messages,
+    get_critical_prefix,
+    get_phase_prompt,
+    get_phase_name,
+)
 from app.models.claude import (
     ClaudeMessage,
     ClaudeMessagesRequest,
@@ -65,6 +72,201 @@ def map_model_name(claude_model: str) -> str:
     """Map Claude model name to vLLM model name."""
     settings = get_settings()
     return settings.model_mapping.get(claude_model, settings.default_vllm_model)
+
+
+def _inject_error_reminder(content: str) -> str:
+    """
+    If a tool result contains error indicators (build errors, runtime errors),
+    append a reminder telling the LLM to re-read the actual file before fixing.
+    This prevents the LLM from relying on cached/memorized file contents.
+    """
+    import re
+
+    content_lower = content.lower()
+
+    # Check for error indicators
+    has_error = any(keyword in content_lower for keyword in [
+        "error:", "error during build", "build failed",
+        "failed to compile", "syntaxerror", "typeerror",
+        "cannot find module", "unexpected token",
+        "expected", "unterminated",
+    ])
+
+    # Check for file references (e.g., "Dashboard.tsx:53:10")
+    has_file_ref = bool(re.search(r'\.\w{2,4}:\d+', content))
+
+    if has_error and has_file_ref:
+        reminder = (
+            "\n\n[IMPORTANT: This result contains build/syntax errors with file references. "
+            "You MUST use Read tool with offset/limit around the error line to see the ACTUAL file content. "
+            "Do NOT rely on your memory of the file. The file may differ from what you remember. "
+            "After reading, use Edit tool to fix the specific line, then re-run the build.]"
+        )
+        content += reminder
+        logger.info("Injected error reminder into tool result")
+
+    return content
+
+
+def _contains_japanese(text: str) -> bool:
+    """Check if text contains Japanese characters (hiragana, katakana, or kanji)."""
+    import re
+    return bool(re.search(r'[\u3040-\u309F\u30A0-\u30FF\u4E00-\u9FFF]', text))
+
+
+def _inject_language_reminder(openai_messages: list) -> None:
+    """
+    If the last user message contains Japanese, append a short system reminder
+    to respond in Japanese. This prevents the LLM from drifting to English
+    due to the large English context (system prompt, tool definitions, etc.).
+    """
+    # Find the last user message
+    last_user_text = ""
+    for msg in reversed(openai_messages):
+        role = msg.role if hasattr(msg, 'role') else msg.get('role', '')
+        content = msg.content if hasattr(msg, 'content') else msg.get('content', '')
+        if role == "user" and isinstance(content, str):
+            last_user_text = content
+            break
+
+    if last_user_text and _contains_japanese(last_user_text):
+        openai_messages.append(
+            OpenAIMessage(role="system", content="[REMINDER: ユーザーは日本語で質問しています。必ず日本語で回答してください。]")
+        )
+        logger.info("Injected Japanese language reminder")
+
+
+VERIFICATION_KEYWORDS = [
+    "検証", "テスト", "動作確認", "動作テスト", "デバッグ",
+    "確認して", "試して", "実行して確認", "curlで", "APIテスト",
+    "verify", "test", "debug", "check", "validate",
+]
+
+VERIFICATION_REMINDER = (
+    "[検証モード] 現在は動作検証フェーズです。以下のルールを厳守してください。\n"
+    "- 推測で結果を報告してはいけません。必ずコマンド（curl, Bash等）を実行して実際の出力を確認してください。\n"
+    "- 実行結果をそのまま引用し、事実に基づいて判断してください。\n"
+    "- 「〜のはずです」「〜と思われます」は禁止。実際に確認した結果だけを報告してください。\n"
+    "- エラーが出たら、エラーメッセージを読み、関連ファイルをRead toolで確認してから修正してください。"
+)
+
+
+def _inject_verification_reminder(openai_messages: list) -> None:
+    """
+    If the user's LAST message contains verification-related keywords,
+    inject a reminder. Automatically off when next message has no keywords.
+    """
+    last_user_text = ""
+    for msg in reversed(openai_messages):
+        role = msg.role if hasattr(msg, 'role') else msg.get('role', '')
+        content = msg.content if hasattr(msg, 'content') else msg.get('content', '')
+        if role == "user" and isinstance(content, str):
+            last_user_text = content
+            break
+
+    if last_user_text and any(kw.lower() in last_user_text.lower() for kw in VERIFICATION_KEYWORDS):
+        openai_messages.append(
+            OpenAIMessage(role="system", content=VERIFICATION_REMINDER)
+        )
+        logger.info("Injected verification mode reminder")
+
+
+def _find_tool_info_by_id(messages: list, tool_use_id: str) -> dict | None:
+    """
+    Find tool_use information (name, input) from message history by tool_use_id.
+
+    Returns:
+        dict with 'name' and 'input' keys, or None if not found
+    """
+    for msg in messages:
+        if isinstance(msg, dict):
+            role = msg.get("role", "")
+            content = msg.get("content", [])
+        else:
+            role = msg.role
+            content = msg.content
+
+        if role == "assistant" and isinstance(content, list):
+            for block in content:
+                block_dict = block if isinstance(block, dict) else (
+                    block.model_dump() if hasattr(block, "model_dump") else {}
+                )
+                if block_dict.get("type") == "tool_use" and block_dict.get("id") == tool_use_id:
+                    return {
+                        "name": block_dict.get("name", "unknown"),
+                        "input": block_dict.get("input", {}),
+                    }
+    return None
+
+
+def _format_tool_result_with_tag(tool_name: str, tool_input: dict, result: str) -> str:
+    """
+    Format tool result with execution tracking tags.
+
+    This helps the LLM distinguish between described actions and actually executed actions.
+
+    Tags:
+    - [BASH_EXECUTED] for Bash commands
+    - [FILE_WRITTEN] for Write operations
+    - [FILE_EDITED] for Edit operations
+    - [FILE_READ] for Read operations
+    - [SEARCH_EXECUTED] for Glob/Grep operations
+    """
+    if tool_name == "Bash":
+        command = tool_input.get("command", "")
+        return f"""[BASH_EXECUTED]
+Command: {command}
+Result:
+{result}
+[/BASH_EXECUTED]"""
+
+    elif tool_name == "Write":
+        file_path = tool_input.get("file_path", "")
+        content = tool_input.get("content", "")
+        # Show first 500 chars of content to avoid huge messages
+        content_preview = content[:500] + ("..." if len(content) > 500 else "")
+        return f"""[FILE_WRITTEN]
+Path: {file_path}
+Content written:
+{content_preview}
+Result: {result}
+[/FILE_WRITTEN]"""
+
+    elif tool_name == "Edit":
+        file_path = tool_input.get("file_path", "")
+        old_string = tool_input.get("old_string", "")
+        new_string = tool_input.get("new_string", "")
+        return f"""[FILE_EDITED]
+Path: {file_path}
+Removed: {repr(old_string[:200])}{"..." if len(old_string) > 200 else ""}
+Added: {repr(new_string[:200])}{"..." if len(new_string) > 200 else ""}
+Result: {result}
+[/FILE_EDITED]"""
+
+    elif tool_name == "Read":
+        file_path = tool_input.get("file_path", "")
+        return f"""[FILE_READ]
+Path: {file_path}
+Content:
+{result}
+[/FILE_READ]"""
+
+    elif tool_name in ("Glob", "Grep"):
+        pattern = tool_input.get("pattern", "")
+        return f"""[SEARCH_EXECUTED]
+Tool: {tool_name}
+Pattern: {pattern}
+Result:
+{result}
+[/SEARCH_EXECUTED]"""
+
+    else:
+        # For other tools, use generic tag
+        return f"""[TOOL_EXECUTED: {tool_name}]
+Input: {json.dumps(tool_input, ensure_ascii=False)[:300]}
+Result:
+{result}
+[/TOOL_EXECUTED]"""
 
 
 def sanitize_tool_call_patterns(text: str) -> str:
@@ -243,12 +445,35 @@ def build_tool_instructions(tools: list | None) -> str:
 When you need to use a tool, output it in the following format:
 <tool_call><function=ToolName><parameter=param_name>value</parameter></function></tool_call>
 
+CRITICAL: Only use the parameter names listed below. Do NOT use parameter names from other systems (e.g., view_range, cmd, path). Unknown parameters cause errors.
+
 Available tools:
 """ + "\n".join(tool_descriptions) + """
 
-Example:
-<tool_call><function=Glob><parameter=pattern>*.py</parameter></function></tool_call>
+Examples:
+
+Read a file:
 <tool_call><function=Read><parameter=file_path>/path/to/file.txt</parameter></function></tool_call>
+
+Read with line range (Read DOES support offset and limit parameters):
+<tool_call><function=Read><parameter=file_path>/path/to/file.txt</parameter><parameter=offset>100</parameter><parameter=limit>50</parameter></function></tool_call>
+
+IMPORTANT: When debugging a build error at line N, ALWAYS use Read with offset=N-5 and limit=10 to see the actual file content around the error.
+
+Edit a file (old_string and new_string are BOTH required):
+<tool_call><function=Edit><parameter=file_path>/path/to/file.txt</parameter><parameter=old_string>old text here</parameter><parameter=new_string>new text here</parameter></function></tool_call>
+
+Delete text (use empty new_string):
+<tool_call><function=Edit><parameter=file_path>/path/to/file.txt</parameter><parameter=old_string>text to delete</parameter><parameter=new_string></parameter></function></tool_call>
+
+Search files:
+<tool_call><function=Glob><parameter=pattern>**/*.py</parameter></function></tool_call>
+
+Run a command:
+<tool_call><function=Bash><parameter=command>ls -la</parameter></function></tool_call>
+
+Write a file:
+<tool_call><function=Write><parameter=file_path>/path/to/file.txt</parameter><parameter=content>file content here</parameter></function></tool_call>
 
 Important: Output the tool_call tag AFTER your thinking (after </think>), not inside the thinking block.
 """
@@ -260,24 +485,34 @@ def convert_claude_to_openai(request: ClaudeMessagesRequest) -> OpenAIChatReques
     openai_messages: list[OpenAIMessage] = []
 
     # Handle system message
+    # 元のシステムプロンプトを保持（ツール定義など重要な情報が含まれる）
     system_content = ""
     if request.system:
         if isinstance(request.system, str):
             system_content = request.system
         elif isinstance(request.system, list):
-            # System can be a list of content blocks
             system_content = " ".join(
                 item.get("text", "") for item in request.system if item.get("type") == "text"
             )
         else:
             system_content = str(request.system)
 
+    logger.info(f"Original system prompt: {len(system_content)} chars")
+
     # システムプロンプト内のTask/TaskOutputの説明を補正
-    # Nemotronがフォアグラウンドタスク後に不要なTaskOutputを呼ぶのを防ぐ
     system_content = _patch_task_instructions(system_content)
 
-    # 行動プロンプトをシステムプロンプト末尾にも追加
-    system_content = system_content + CLAUDE_BEHAVIOR_PROMPT
+    # フェーズ検出: 会話履歴全体から最後のフェーズ切り替えを検出
+    current_phase = detect_phase_from_messages(request.messages)
+    phase_prompt = get_phase_prompt(current_phase)
+    logger.info(f"Phase: {get_phase_name(current_phase)}")
+
+    # プロンプト配置:
+    # 1. CRITICAL_PREFIX (最小限の警告) → 最初
+    # 2. Claude Code システムプロンプト → 中間
+    # 3. phase_prompt (詳細ルール) → 最後
+    critical_prefix = get_critical_prefix()
+    system_content = critical_prefix + "\n\n" + system_content + "\n\n" + phase_prompt
 
     # ドキュメントモード検出: ユーザーメッセージにONキーワードがあれば有効化
     if detect_documentation_mode(request.messages):
@@ -320,7 +555,22 @@ def convert_claude_to_openai(request: ClaudeMessagesRequest) -> OpenAIChatReques
                             if isinstance(item, dict) and item.get("type") == "text"
                         )
                     content_str = str(tool_content)
-                    logger.info(f"tool_result (tool_use_id={tool_use_id}): {content_str[:300]}")
+
+                    # Find tool info and format with execution tracking tag
+                    tool_info = _find_tool_info_by_id(request.messages, tool_use_id)
+                    if tool_info:
+                        tool_name = tool_info["name"]
+                        tool_input = tool_info["input"]
+                        content_str = _format_tool_result_with_tag(tool_name, tool_input, content_str)
+                        logger.info(f"tool_result tagged [{tool_name}] (tool_use_id={tool_use_id})")
+                        # Show first 300 chars of tagged content for verification
+                        logger.info(f"Tagged content: {content_str[:300]}")
+                    else:
+                        logger.info(f"tool_result (tool_use_id={tool_use_id}): {content_str[:300]}")
+
+                    # If tool result contains errors, inject reminder to re-read files
+                    content_str = _inject_error_reminder(content_str)
+
                     openai_messages.append(
                         OpenAIMessage(
                             role="tool",
@@ -372,6 +622,38 @@ def convert_claude_to_openai(request: ClaudeMessagesRequest) -> OpenAIChatReques
     max_output_tokens = request.max_tokens
     logger.info(f"max_tokens from client: {max_output_tokens}")
 
+    # Haiku is used by Claude Code for lightweight sub-tasks (file path extraction, etc.)
+    # Local LLMs waste tokens on these simple tasks, so we limit output and disable thinking.
+    is_haiku = "haiku" in request.model.lower()
+
+    # Inject Japanese language reminder if the user's last message is in Japanese.
+    # Local LLMs tend to drift to English due to the large English context (system prompt,
+    # tool definitions, tool results). A short reminder right before generation is effective.
+    if not is_haiku:
+        _inject_language_reminder(openai_messages)
+        _inject_verification_reminder(openai_messages)
+    if is_haiku:
+        max_output_tokens = min(max_output_tokens, 500)
+        logger.info(f"Haiku sub-task detected: max_tokens capped to {max_output_tokens}, thinking disabled")
+
+    # Determine enable_thinking based on client request and system prompt length
+    settings = get_settings()
+    client_thinking_enabled = (
+        request.thinking is not None
+        and request.thinking.get("type") == "enabled"
+    )
+    if is_haiku:
+        enable_thinking = False
+    elif client_thinking_enabled:
+        enable_thinking = True
+    else:
+        enable_thinking = len(system_content) >= settings.thinking_threshold_chars
+    logger.info(
+        f"enable_thinking: {enable_thinking} "
+        f"(client_thinking: {client_thinking_enabled}, "
+        f"prompt: {len(system_content)} chars, threshold: {settings.thinking_threshold_chars})"
+    )
+
     # テキストベースのツール呼び出しを使用するため、vLLMにはツールを渡さない
     # ツール形式はシステムプロンプトで指示済み
 
@@ -383,6 +665,7 @@ def convert_claude_to_openai(request: ClaudeMessagesRequest) -> OpenAIChatReques
         top_p=request.top_p,
         stop=request.stop_sequences,
         stream=request.stream,
+        chat_template_kwargs={"enable_thinking": enable_thinking},
     )
 
 
@@ -569,7 +852,7 @@ def build_message_delta_event(
     return {
         "type": "message_delta",
         "delta": {"stop_reason": stop_reason, "stop_sequence": None},
-        "usage": {"output_tokens": output_tokens},
+        "usage": {"input_tokens": input_tokens, "output_tokens": output_tokens},
     }
 
 

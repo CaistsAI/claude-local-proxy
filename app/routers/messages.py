@@ -36,6 +36,29 @@ from app.services.vllm_client import get_vllm_client
 logger = logging.getLogger(__name__)
 
 
+class RepetitionDetector:
+    """Detect token/pattern repetition in streaming output to prevent infinite loops."""
+
+    def __init__(self, token_threshold: int = 10, pattern_threshold: int = 5, pattern_max_len: int = 30):
+        """
+        Args:
+            token_threshold: Trigger if the same token appears this many times consecutively.
+            pattern_threshold: Trigger if a short pattern repeats this many times.
+            pattern_max_len: Maximum pattern length to check for repetition.
+        """
+        self.recent_tokens: list[str] = []
+        self.recent_text = ""
+        self.token_threshold = token_threshold
+        self.pattern_threshold = pattern_threshold
+        self.pattern_max_len = pattern_max_len
+
+    def check(self, text: str) -> bool:
+        """Add text and return True if repetition is detected.
+        Currently disabled due to false positives with markdown tables and separators.
+        """
+        return False
+
+
 def _fill_missing_tool_params(tool_name: str, params: dict) -> tuple[str, dict]:
     """
     Fill in missing required parameters for known Claude Code tools.
@@ -177,14 +200,25 @@ async def stream_response(
     thinking_block_started = False
     thinking_ended = False
     think_buffer = ""
+    thinking_token_count = 0
 
-    # Text buffer (all content after </think>)
+    # Text buffer for detecting tool call tags (lookahead buffer)
     text_buffer = ""
+    # Whether we've started a text content block for incremental streaming
+    text_block_started = False
 
     # OpenAI native tool_calls
     tool_calls: dict[int, dict[str, Any]] = {}
     tool_block_indices: dict[int, int] = {}
     finish_reason = None
+
+    # Possible tool call tag prefixes for lookahead detection
+    TOOL_TAG_PREFIXES = ("<tool_call>", "<function=")
+    TOOL_TAG_MAX_LEN = len("<tool_call>")  # longest prefix to buffer
+
+    # Repetition detection
+    repetition_detector = RepetitionDetector()
+    repetition_detected = False
 
     try:
         # 1. message_start
@@ -202,13 +236,47 @@ async def stream_response(
                 choice = chunk["choices"][0]
                 delta = choice.get("delta", {})
 
+                # Handle reasoning_content from vLLM reasoning parser
+                reasoning_content = delta.get("reasoning_content", "")
+                if reasoning_content:
+                    output_tokens += 1
+                    thinking_token_count += 1
+
+                    # Check for repetition in reasoning
+                    if repetition_detector.check(reasoning_content):
+                        logger.warning(
+                            f"Repetition detected in reasoning at token {thinking_token_count}. "
+                            f"Last tokens: {repr(reasoning_content)}"
+                        )
+                        if thinking_block_started:
+                            event_data = build_content_block_stop_event(index=current_block_index)
+                            yield {"event": "content_block_stop", "data": json.dumps(event_data)}
+                            current_block_index += 1
+                        thinking_ended = True
+                        repetition_detected = True
+                        break
+
+                    if not thinking_block_started:
+                        event_data = build_thinking_block_start_event(index=current_block_index)
+                        yield {"event": "content_block_start", "data": json.dumps(event_data)}
+                        thinking_block_started = True
+                    thinking_content += reasoning_content
+                    think_buffer += reasoning_content
+                    event_data = build_thinking_delta_event(reasoning_content, index=current_block_index)
+                    yield {"event": "content_block_delta", "data": json.dumps(event_data)}
+                    continue
+
                 content = delta.get("content", "")
                 if content:
                     output_tokens += 1
 
                     # Phase 1: Thinking phase (before </think>)
+                    # Also handles partial reasoning parser case where
+                    # reasoning_content captured only the first few tokens
+                    # and the rest of thinking arrives via content.
                     if not thinking_ended:
                         think_buffer += content
+                        thinking_token_count += 1
 
                         if "</think>" in think_buffer:
                             parts = think_buffer.split("</think>", 1)
@@ -247,9 +315,70 @@ async def stream_response(
                             event_data = build_thinking_delta_event(content, index=current_block_index)
                             yield {"event": "content_block_delta", "data": json.dumps(event_data)}
 
-                    # Phase 2: After thinking - just buffer everything
+                    # Phase 2: After thinking - incremental streaming with tool call detection
                     else:
+                        # Check for repetition in text output
+                        if repetition_detector.check(content):
+                            logger.warning(
+                                f"Repetition detected in text output at token {output_tokens}. "
+                                f"Last token: {repr(content)}"
+                            )
+                            repetition_detected = True
+                            break
+
                         text_buffer += content
+
+                        # Try to flush safe text from buffer
+                        while text_buffer:
+                            # Check if buffer might be the start of a tool call tag
+                            might_be_tag = False
+                            for prefix in TOOL_TAG_PREFIXES:
+                                # If buffer is a prefix of a tag, wait for more data
+                                if prefix.startswith(text_buffer) and len(text_buffer) < len(prefix):
+                                    might_be_tag = True
+                                    break
+                                # If buffer contains a complete tag start, stop flushing
+                                if prefix in text_buffer:
+                                    # Flush text before the tag
+                                    tag_pos = text_buffer.find(prefix)
+                                    if tag_pos > 0:
+                                        flush_text = text_buffer[:tag_pos]
+                                        text_buffer = text_buffer[tag_pos:]
+                                        if not text_block_started:
+                                            event_data = build_content_block_start_event(index=current_block_index)
+                                            yield {"event": "content_block_start", "data": json.dumps(event_data)}
+                                            text_block_started = True
+                                        event_data = build_content_block_delta_event(flush_text, index=current_block_index)
+                                        yield {"event": "content_block_delta", "data": json.dumps(event_data)}
+                                    # Buffer now starts with a tool tag - hold it for end-of-stream parsing
+                                    might_be_tag = True
+                                    break
+
+                            if might_be_tag:
+                                break
+
+                            # Buffer doesn't look like a tag start - check for '<' that could begin one
+                            lt_pos = text_buffer.find("<")
+                            if lt_pos < 0:
+                                # No '<' at all - safe to flush entire buffer
+                                flush_text = text_buffer
+                                text_buffer = ""
+                            elif lt_pos > 0:
+                                # Flush up to the '<'
+                                flush_text = text_buffer[:lt_pos]
+                                text_buffer = text_buffer[lt_pos:]
+                            else:
+                                # Starts with '<' but not a known prefix - flush just the '<'
+                                flush_text = "<"
+                                text_buffer = text_buffer[1:]
+
+                            if flush_text:
+                                if not text_block_started:
+                                    event_data = build_content_block_start_event(index=current_block_index)
+                                    yield {"event": "content_block_start", "data": json.dumps(event_data)}
+                                    text_block_started = True
+                                event_data = build_content_block_delta_event(flush_text, index=current_block_index)
+                                yield {"event": "content_block_delta", "data": json.dumps(event_data)}
 
                 # Handle OpenAI native tool_calls
                 tool_calls_delta = delta.get("tool_calls", [])
@@ -288,6 +417,34 @@ async def stream_response(
                 input_tokens = usage.get("prompt_tokens", input_tokens)
                 output_tokens = usage.get("completion_tokens", output_tokens)
 
+        # If repetition was detected, close open blocks and end
+        if repetition_detected:
+            if text_block_started:
+                event_data = build_content_block_stop_event(index=current_block_index)
+                yield {"event": "content_block_stop", "data": json.dumps(event_data)}
+                current_block_index += 1
+            elif current_block_index == 0:
+                # No content emitted yet - emit empty text block
+                event_data = build_content_block_start_event(index=0)
+                yield {"event": "content_block_start", "data": json.dumps(event_data)}
+                event_data = build_content_block_stop_event(index=0)
+                yield {"event": "content_block_stop", "data": json.dumps(event_data)}
+                current_block_index += 1
+
+            event_data = build_message_delta_event(
+                stop_reason="end_turn",
+                input_tokens=input_tokens,
+                output_tokens=output_tokens,
+            )
+            yield {"event": "message_delta", "data": json.dumps(event_data)}
+            yield {"event": "message_stop", "data": json.dumps(build_message_stop_event())}
+
+            total_time = time.time() - start_time
+            logger.warning(
+                f"Stream terminated due to repetition: {output_tokens} tokens in {total_time:.2f}s"
+            )
+            return
+
         # Finalize: close any open blocks
         if thinking_block_started and not thinking_ended:
             event_data = build_content_block_stop_event(index=current_block_index)
@@ -299,11 +456,21 @@ async def stream_response(
             event_data = build_content_block_stop_event(index=block_index)
             yield {"event": "content_block_stop", "data": json.dumps(event_data)}
 
-        # Parse text_buffer for tool calls and text
+        # Close the incrementally-streamed text block if it was started
+        # (only if no tool calls remain in the buffer)
         streamed_tools = []
-        logger.info(f"text_buffer ({len(text_buffer)} chars): {repr(text_buffer[:500])}")
+
+        # Parse any remaining text_buffer for tool calls
+        logger.info(f"remaining text_buffer ({len(text_buffer)} chars): {repr(text_buffer[:500])}")
         if text_buffer.strip():
-            # Extract tool calls from text buffer
+            # Close the text block before emitting tool calls
+            if text_block_started:
+                event_data = build_content_block_stop_event(index=current_block_index)
+                yield {"event": "content_block_stop", "data": json.dumps(event_data)}
+                current_block_index += 1
+                text_block_started = False
+
+            # Extract tool calls from remaining buffer
             remaining = text_buffer
             while True:
                 # Find tool call start
@@ -319,7 +486,6 @@ async def stream_response(
                 # Emit text before tool call
                 pre_text = remaining[:tool_start].strip()
                 if pre_text:
-                    # Remove any stray XML tags
                     pre_text = re.sub(r'</?\s*think\s*>', '', pre_text).strip()
                     if pre_text:
                         event_data = build_content_block_start_event(index=current_block_index)
@@ -355,7 +521,6 @@ async def stream_response(
                     for match in re.finditer(r'<parameter=(\w+)>\s*(.*?)\s*</parameter>', tool_text, re.DOTALL):
                         param_name = match.group(1)
                         param_value = match.group(2).strip()
-                        # Handle Python-style booleans (True/False -> true/false)
                         if param_value == "True":
                             params[param_name] = True
                         elif param_value == "False":
@@ -372,7 +537,6 @@ async def stream_response(
 
                     logger.info(f"Tool call: {tool_name}({params})")
 
-                    # Emit tool_use block
                     event_data = build_tool_use_block_start_event(
                         index=current_block_index, tool_id=tool_id, tool_name=tool_name,
                     )
@@ -386,15 +550,12 @@ async def stream_response(
                     current_block_index += 1
                     streamed_tools.append({"name": tool_name})
 
-                # Move past this tool call
                 remaining = remaining[end_idx + len(end_marker):]
-                # Skip trailing </tool_call> if we ended on </function>
                 if end_marker == "</function>":
                     remaining = re.sub(r'^\s*</tool_call>', '', remaining)
 
-            # Emit remaining text (after all tool calls)
+            # Emit remaining text after all tool calls
             final_text = remaining.strip()
-            # Clean up any XML artifacts
             final_text = re.sub(r'</?(?:tool_call|function|parameter|think)[^>]*>', '', final_text).strip()
             if final_text:
                 event_data = build_content_block_start_event(index=current_block_index)
@@ -404,6 +565,13 @@ async def stream_response(
                 event_data = build_content_block_stop_event(index=current_block_index)
                 yield {"event": "content_block_stop", "data": json.dumps(event_data)}
                 current_block_index += 1
+        else:
+            # No tool calls in buffer - just close the text block
+            if text_block_started:
+                event_data = build_content_block_stop_event(index=current_block_index)
+                yield {"event": "content_block_stop", "data": json.dumps(event_data)}
+                current_block_index += 1
+                text_block_started = False
 
         # If no content was emitted at all, emit empty text block
         if current_block_index == 0:

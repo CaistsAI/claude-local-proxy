@@ -86,6 +86,7 @@ class ClaudeMessagesRequest(BaseModel):
     stream: bool = False
     tools: list[ToolDefinition] | None = None
     tool_choice: dict[str, Any] | None = None
+    thinking: dict[str, Any] | None = None
     metadata: dict[str, Any] | None = None
 
 

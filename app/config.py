@@ -21,7 +21,11 @@ class Settings(BaseSettings):
     connect_timeout: float = 10.0
 
     # Logging
-    log_level: str = "info"
+    log_level: str = "debug"
+
+    # Thinking threshold: system prompt shorter than this disables thinking
+    # Lightweight tasks (topic classification etc.) have short prompts (~1.6K chars)
+    thinking_threshold_chars: int = 5000
 
     # Model mapping: Claude model name -> Backend model name
     # Default uses environment variable DEFAULT_VLLM_MODEL
