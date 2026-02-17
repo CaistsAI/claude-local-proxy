@@ -23,10 +23,9 @@ services:
       --tensor-parallel-size 1
       --max-model-len 200000
       --gpu-memory-utilization 0.90
-      --max-num-seqs 4
+      --max-num-seqs 2
       --enable-prefix-caching
       --trust-remote-code
-      --reasoning-parser deepseek_r1
     deploy:
       resources:
         reservations:
@@ -44,5 +43,3 @@ services:
 
 volumes:
   huggingface_cache:
-    external: true
-    name: claude_proxy_huggingface_cache

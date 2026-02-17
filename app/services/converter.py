@@ -5,13 +5,7 @@ import uuid
 from typing import Any
 
 from app.config import get_settings
-from app.prompts.behavior_instructions import (
-    CLAUDE_BEHAVIOR_PROMPT,
-    DOCUMENTATION_ENGINEER_PROMPT,
-    detect_documentation_mode,
-)
 from app.prompts.phase_prompts import (
-    COMMON_RULES,
     detect_phase_from_messages,
     get_critical_prefix,
     get_phase_prompt,
@@ -37,6 +31,81 @@ from app.models.openai import (
 )
 
 logger = logging.getLogger(__name__)
+
+# Cache for working directory extracted from Claude Code's system prompt.
+# Set once on first main request, reused for all subsequent requests.
+_cached_working_dir: str | None = None
+
+
+
+def get_working_dir() -> str | None:
+    """Return the cached working directory extracted from Claude Code's system prompt."""
+    return _cached_working_dir
+
+
+def _get_error_recovery_hint(tool_name: str, error_text: str) -> str:
+    """Return specific recovery instructions based on tool name and error content."""
+    error_lower = error_text.lower()
+
+    if tool_name == "Edit":
+        if "not found in file" in error_lower or "string to replace" in error_lower:
+            return (
+                "RECOVERY: Your old_string did not match the file content. "
+                "Do NOT guess the content. Instead:\n"
+                "1. Use Read tool to see the actual file content\n"
+                "2. Use Write tool to overwrite the entire file with corrected content"
+            )
+        if "old_string and new_string are" in error_lower and "same" in error_lower:
+            return (
+                "RECOVERY: old_string and new_string were identical — no change was made. "
+                "Read the file again and provide a different new_string."
+            )
+        return (
+            "RECOVERY: Edit failed. Use Read to check the file, then use Write to overwrite it."
+        )
+
+    if tool_name == "Read":
+        if "eisdir" in error_lower or "directory" in error_lower:
+            return (
+                "RECOVERY: You tried to Read a directory, not a file. "
+                "Use Glob to find the specific file, then Read that file path."
+            )
+        if "enoent" in error_lower or "no such file" in error_lower:
+            return (
+                "RECOVERY: File does not exist. Use Glob(**/<filename>) to search for it."
+            )
+        return "RECOVERY: Read failed. Check the file path and try again."
+
+    if tool_name == "Bash":
+        if "command not found" in error_lower or "exit code 127" in error_lower or "no such file or directory" in error_lower:
+            return (
+                "RECOVERY: Path or command not found. The directory/file name may be wrong "
+                "(e.g., '.venv' vs 'venv', 'src' vs 'app').\n"
+                "1. Use `ls -la <parent_dir>/` to see what actually exists\n"
+                "2. Use `find <project_dir> -type f -name '<filename>' | head -5` to search\n"
+                "3. Use the FOUND path in your next command\n"
+                "Do NOT repeat the same path that failed."
+            )
+        if "permission denied" in error_lower:
+            return (
+                "RECOVERY: Permission denied.\n"
+                "1. Check permissions: `ls -la <path>`\n"
+                "2. Make executable if needed: `chmod +x <path>`"
+            )
+        return "RECOVERY: Command failed. Read the error output and fix the issue."
+
+    if tool_name == "Write":
+        if "eisdir" in error_lower or "directory" in error_lower:
+            return "RECOVERY: You specified a directory, not a file path. Add a filename."
+        return "RECOVERY: Write failed. Check the file path and content."
+
+    if tool_name == "AskUserQuestion":
+        return (
+            "RECOVERY: AskUserQuestion failed. Do NOT retry AskUserQuestion. "
+            "Skip the question and continue with your current task."
+        )
+
+    return "RECOVERY: Tool call failed. Read the error and retry with a corrected approach."
 
 
 def parse_thinking_from_text(text: str) -> tuple[str | None, str]:
@@ -135,40 +204,6 @@ def _inject_language_reminder(openai_messages: list) -> None:
         )
         logger.info("Injected Japanese language reminder")
 
-
-VERIFICATION_KEYWORDS = [
-    "検証", "テスト", "動作確認", "動作テスト", "デバッグ",
-    "確認して", "試して", "実行して確認", "curlで", "APIテスト",
-    "verify", "test", "debug", "check", "validate",
-]
-
-VERIFICATION_REMINDER = (
-    "[検証モード] 現在は動作検証フェーズです。以下のルールを厳守してください。\n"
-    "- 推測で結果を報告してはいけません。必ずコマンド（curl, Bash等）を実行して実際の出力を確認してください。\n"
-    "- 実行結果をそのまま引用し、事実に基づいて判断してください。\n"
-    "- 「〜のはずです」「〜と思われます」は禁止。実際に確認した結果だけを報告してください。\n"
-    "- エラーが出たら、エラーメッセージを読み、関連ファイルをRead toolで確認してから修正してください。"
-)
-
-
-def _inject_verification_reminder(openai_messages: list) -> None:
-    """
-    If the user's LAST message contains verification-related keywords,
-    inject a reminder. Automatically off when next message has no keywords.
-    """
-    last_user_text = ""
-    for msg in reversed(openai_messages):
-        role = msg.role if hasattr(msg, 'role') else msg.get('role', '')
-        content = msg.content if hasattr(msg, 'content') else msg.get('content', '')
-        if role == "user" and isinstance(content, str):
-            last_user_text = content
-            break
-
-    if last_user_text and any(kw.lower() in last_user_text.lower() for kw in VERIFICATION_KEYWORDS):
-        openai_messages.append(
-            OpenAIMessage(role="system", content=VERIFICATION_REMINDER)
-        )
-        logger.info("Injected verification mode reminder")
 
 
 def _find_tool_info_by_id(messages: list, tool_use_id: str) -> dict | None:
@@ -285,6 +320,10 @@ def sanitize_tool_call_patterns(text: str) -> str:
     # Escape patterns that the output parser uses for tool call detection
     # (see routers/messages.py: "<tool_call>", "<function=", "</function>",
     #  "<parameter=", "</parameter>")
+    # Also escape <tools> tags that the model sometimes uses for tool calls
+    # (these pollute conversation history and teach the model bad patterns)
+    text = text.replace('<tools>', '<\u200btools>')
+    text = text.replace('</tools>', '</\u200btools>')
     text = text.replace('<function=', '<\u200bfunction=')
     text = text.replace('</function>', '</\u200bfunction>')
     text = text.replace('<tool_call>', '<\u200btool_call>')
@@ -382,6 +421,94 @@ def convert_claude_tool_choice_to_openai(tool_choice: dict | None) -> str | dict
     return "auto"
 
 
+def _extract_environment_info(system_content: str) -> dict:
+    """Extract dynamic environment info from Claude Code's native system prompt."""
+    import re
+    info = {}
+
+    m = re.search(r'Primary working directory:\s*(\S+)', system_content)
+    if m:
+        info['working_dir'] = m.group(1)
+
+    m = re.search(r'Platform:\s*(\S+)', system_content)
+    if m:
+        info['platform'] = m.group(1)
+
+    m = re.search(r'Current branch:\s*(\S+)', system_content)
+    if m:
+        info['branch'] = m.group(1)
+
+    # Extract git status block (from "Status:" to next blank line or section)
+    m = re.search(r'Status:\n((?:.*\n)*?)(?:\n(?=[A-Z])|\Z)', system_content)
+    if m:
+        info['git_status'] = m.group(1).strip()
+
+    return info
+
+
+def _build_slim_native_prompt(env_info: dict) -> str:
+    """Build a slim replacement for the native system prompt (~2000 chars)."""
+    lines = [
+        "# Environment",
+    ]
+    if env_info.get('working_dir'):
+        lines.append(f"Working directory: {env_info['working_dir']}")
+    if env_info.get('platform'):
+        lines.append(f"Platform: {env_info['platform']}")
+    if env_info.get('branch'):
+        lines.append(f"Git branch: {env_info['branch']}")
+    if env_info.get('git_status'):
+        lines.append(f"Git status:\n{env_info['git_status']}")
+
+    lines.append("")
+    lines.append("# Tool Usage Rules")
+    lines.append("- Use Read tool to read files (NOT cat/head/tail)")
+    lines.append("- Use Write tool to create files (NOT echo/cat heredoc)")
+    lines.append("- IMPORTANT: Before using Write on an EXISTING file, you MUST Read it first. For NEW files, Write directly.")
+    lines.append("- Use Edit tool to modify files (NOT sed/awk)")
+    lines.append("- Use Glob tool to find files by pattern (NOT find)")
+    lines.append("- Use Grep tool to search content (NOT grep/rg)")
+    lines.append("- Use Bash ONLY for system commands that require shell execution")
+    lines.append("- If a tool call is denied, do not retry the same call. Adjust your approach.")
+    lines.append("- If Read fails (file not found), use Glob to search for the file, then Read the found path.")
+    lines.append("")
+    lines.append("# Working Directory")
+    lines.append("All file_path in Read/Write/Edit/Glob/Grep use RELATIVE paths from your working directory.")
+    lines.append("Example: src/main.py, docs/plan.md (NOT absolute paths)")
+    lines.append("Bash commands also start from your working directory.")
+    lines.append("")
+    lines.append("# Bash Commands")
+    lines.append("Before running Bash commands, understand the directory structure first (use `ls` to check).")
+    lines.append("Verify paths, module names, and working directories before executing.")
+    lines.append("If a command fails, do NOT retry the same command. Check the directory structure and fix the command.")
+    lines.append("")
+    lines.append("# Thinking")
+    lines.append("Do NOT deliberate on formatting. If going in circles, STOP and act.")
+    lines.append("NEVER output tool calls inside <think> block. First close thinking with </think>, then call tools.")
+    lines.append("")
+    lines.append("# Task/TaskOutput")
+    lines.append("Task tool returns result directly. NEVER call TaskOutput after Task.")
+    lines.append("TaskOutput is ONLY for Bash(run_in_background=true).")
+    lines.append("")
+    lines.append("# AskUserQuestion")
+    lines.append("Call AskUserQuestion with this exact parameter structure:")
+    lines.append('questions: [{"question": "Choose next step", "header": "Next", "options": [{"label": "Option A", "description": "Do A"}, {"label": "Option B", "description": "Do B"}], "multiSelect": false}]')
+    lines.append("Do NOT output AskUserQuestion as text or JSON. Call it as a tool.")
+    lines.append("")
+    lines.append("# Tool Rejection")
+    lines.append("If a tool call is rejected, retry with corrected parameters or ask user.")
+    lines.append("When instructed to save to a file, use Write tool. Do NOT just output the content as text.")
+    lines.append("")
+    lines.append("# Prohibited Tools")
+    lines.append("NEVER call EnterPlanMode or ExitPlanMode. Use the phase workflow instead.")
+    lines.append("")
+    lines.append("# Response Style")
+    lines.append("- Be concise and direct")
+    lines.append("- Tags like <system-reminder> contain system information, not user content")
+
+    return "\n".join(lines)
+
+
 def _patch_task_instructions(system_content: str) -> str:
     """
     Rewrite Task/TaskOutput descriptions in the system prompt to prevent
@@ -469,8 +596,11 @@ Edit a file (old_string and new_string are BOTH required):
 Delete text (use empty new_string):
 <tool_call><function=Edit><parameter=file_path>/path/to/file.txt</parameter><parameter=old_string>text to delete</parameter><parameter=new_string></parameter></function></tool_call>
 
-Search files:
+Search files by name:
 <tool_call><function=Glob><parameter=pattern>**/*.py</parameter></function></tool_call>
+
+Search file contents:
+<tool_call><function=Grep><parameter=pattern>def main</parameter><parameter=path>/path/to/project</parameter></function></tool_call>
 
 Run a command:
 <tool_call><function=Bash><parameter=command>ls -la</parameter></function></tool_call>
@@ -500,34 +630,98 @@ def convert_claude_to_openai(request: ClaudeMessagesRequest) -> OpenAIChatReques
         else:
             system_content = str(request.system)
 
-    logger.info(f"Original system prompt: {len(system_content)} chars")
+    logger.info(f"Original system prompt: {len(system_content)} chars, preview: {system_content[:200]}")
 
-    # システムプロンプト内のTask/TaskOutputの説明を補正
-    system_content = _patch_task_instructions(system_content)
+    # Extract and cache working directory from Claude Code system prompt
+    global _cached_working_dir
+    if _cached_working_dir is None:
+        import re as _re
+        _cwd_match = _re.search(r'Primary working directory:\s*(\S+)', system_content)
+        if _cwd_match:
+            _cached_working_dir = _cwd_match.group(1)
+            logger.info(f"Cached working directory: {_cached_working_dir}")
 
-    # フェーズ検出: 会話履歴全体から最後のフェーズ切り替えを検出
-    current_phase = detect_phase_from_messages(request.messages)
-    phase_prompt = get_phase_prompt(current_phase)
-    logger.info(f"Phase: {get_phase_name(current_phase)}")
+    is_haiku = "haiku" in request.model.lower()
 
-    # プロンプト配置:
-    # 1. CRITICAL_PREFIX (最小限の警告) → 最初
-    # 2. Claude Code システムプロンプト → 中間
-    # 3. phase_prompt (詳細ルール) → 最後
-    critical_prefix = get_critical_prefix()
-    system_content = critical_prefix + "\n\n" + system_content + "\n\n" + phase_prompt
+    # Debug: dump incoming messages summary
+    for idx, msg in enumerate(request.messages):
+        if isinstance(msg, dict):
+            _role = msg.get("role", "?")
+            _content = msg.get("content", "")
+        else:
+            _role = getattr(msg, "role", "?")
+            _content = getattr(msg, "content", "")
+        if isinstance(_content, str):
+            _preview = _content[:150].replace("\n", "\\n")
+        elif isinstance(_content, list):
+            _types = [
+                (b.get("type", "?") if isinstance(b, dict) else getattr(b, "type", "?"))
+                for b in _content[:5]
+            ]
+            _first_text = ""
+            for b in _content:
+                b_dict = b if isinstance(b, dict) else (b.model_dump() if hasattr(b, "model_dump") else {})
+                if b_dict.get("type") == "text":
+                    _first_text = str(b_dict.get("text", ""))[:150].replace("\n", "\\n")
+                    break
+            _preview = f"blocks={len(_content)} types={_types} first_text={_first_text}"
+        else:
+            _preview = str(_content)[:150]
+        logger.info(f"MSG[{idx}] role={_role} {_preview}")
 
-    # ドキュメントモード検出: ユーザーメッセージにONキーワードがあれば有効化
-    if detect_documentation_mode(request.messages):
-        logger.info("Documentation mode: ACTIVE")
-        system_content = system_content + DOCUMENTATION_ENGINEER_PROMPT
+    # Pre-scan: find tool_use_ids from suggestion mode (unexecuted tool calls).
+    # Claude Code sends haiku requests for suggestions; when the proxy returns tool_use,
+    # Claude Code doesn't execute them and returns "No tools needed for suggestion".
+    # These contaminate the conversation history, so we filter them out.
+    suggestion_tool_ids = set()
+    for msg in request.messages:
+        if isinstance(msg, dict):
+            msg_role = msg.get("role", "user")
+            msg_content = msg.get("content", "")
+        else:
+            msg_role = msg.role
+            msg_content = msg.content
+        if msg_role == "user" and isinstance(msg_content, list):
+            for block in msg_content:
+                block_dict = block if isinstance(block, dict) else (
+                    block.model_dump() if hasattr(block, "model_dump") else {}
+                )
+                if block_dict.get("type") == "tool_result":
+                    tc = block_dict.get("content", "")
+                    if isinstance(tc, list):
+                        tc = " ".join(
+                            item.get("text", "") for item in tc
+                            if isinstance(item, dict) and item.get("type") == "text"
+                        )
+                    if "No tools needed for suggestion" in str(tc):
+                        suggestion_tool_ids.add(block_dict.get("tool_use_id", ""))
+    if suggestion_tool_ids:
+        logger.info(f"Filtering {len(suggestion_tool_ids)} suggestion-mode tool results from conversation")
+
+
+    if is_haiku:
+        # Haiku requests are for suggestions/autocomplete.
+        # Don't inject phase prompts or tool instructions to:
+        # 1. Reduce context size (save vLLM tokens)
+        # 2. Prevent tool_use in responses (avoids "No tools needed for suggestion" contamination)
+        logger.info("Haiku suggestion request: skipping phase prompts and tool instructions")
     else:
-        logger.info("Documentation mode: off")
+        # システムプロンプト内のTask/TaskOutputの説明を補正
+        system_content = _patch_task_instructions(system_content)
 
-    # ツールがある場合、形式指示を追加
-    tool_instructions = build_tool_instructions(request.tools)
-    if tool_instructions:
-        system_content = system_content + tool_instructions
+        # フェーズ検出: 会話履歴全体から最後のフェーズ切り替えを検出
+        current_phase = detect_phase_from_messages(request.messages)
+        phase_prompt = get_phase_prompt(current_phase)
+        logger.info(f"Phase: {get_phase_name(current_phase)}")
+
+        # プロンプト配置:
+        # 1. CRITICAL_PREFIX (最小限の警告) → 最初
+        # 2. phase_prompt (詳細ルール) → 中間（モデルの注意力が高い位置）
+        # 3. Claude Code システムプロンプト → 最後
+        critical_prefix = get_critical_prefix()
+        env_info = _extract_environment_info(system_content)
+        slim_native = _build_slim_native_prompt(env_info)
+        system_content = critical_prefix + "\n\n" + phase_prompt + "\n\n" + slim_native
 
     if system_content:
         logger.info(f"System prompt length: {len(system_content)} chars")
@@ -549,8 +743,12 @@ def convert_claude_to_openai(request: ClaudeMessagesRequest) -> OpenAIChatReques
             for block in content:
                 block_dict = block if isinstance(block, dict) else block.model_dump()
                 if block_dict.get("type") == "tool_result":
-                    # Convert to OpenAI tool message
                     tool_use_id = block_dict.get("tool_use_id", "")
+                    # Skip suggestion-mode tool results (unexecuted tools)
+                    if tool_use_id in suggestion_tool_ids:
+                        logger.info(f"Filtered suggestion-mode tool_result (id={tool_use_id})")
+                        continue
+                    # Convert to OpenAI tool message
                     tool_content = block_dict.get("content", "")
                     if isinstance(tool_content, list):
                         tool_content = " ".join(
@@ -559,13 +757,29 @@ def convert_claude_to_openai(request: ClaudeMessagesRequest) -> OpenAIChatReques
                         )
                     content_str = str(tool_content)
 
+                    # Detect error results (is_error flag or <tool_use_error> in content)
+                    is_error = block_dict.get("is_error", False)
+                    is_tool_error = is_error or "<tool_use_error>" in content_str
+
                     # Find tool info and format with execution tracking tag
                     tool_info = _find_tool_info_by_id(request.messages, tool_use_id)
                     if tool_info:
                         tool_name = tool_info["name"]
                         tool_input = tool_info["input"]
-                        content_str = _format_tool_result_with_tag(tool_name, tool_input, content_str)
-                        logger.info(f"tool_result tagged [{tool_name}] (tool_use_id={tool_use_id})")
+                        if is_tool_error:
+                            # Tag as ERROR with specific recovery instructions
+                            file_path = tool_input.get("file_path", tool_input.get("command", ""))
+                            recovery = _get_error_recovery_hint(tool_name, content_str)
+                            content_str = f"""[TOOL_ERROR: {tool_name}]
+Target: {file_path}
+Error: {content_str}
+[/TOOL_ERROR]
+
+{recovery}"""
+                            logger.info(f"tool_result tagged [TOOL_ERROR: {tool_name}] (tool_use_id={tool_use_id})")
+                        else:
+                            content_str = _format_tool_result_with_tag(tool_name, tool_input, content_str)
+                            logger.info(f"tool_result tagged [{tool_name}] (tool_use_id={tool_use_id})")
                         # Show first 300 chars of tagged content for verification
                         logger.info(f"Tagged content: {content_str[:300]}")
                     else:
@@ -594,8 +808,12 @@ def convert_claude_to_openai(request: ClaudeMessagesRequest) -> OpenAIChatReques
             for block in content:
                 block_dict = block if isinstance(block, dict) else block.model_dump()
                 if block_dict.get("type") == "text":
-                    text_parts.append(block_dict.get("text", ""))
+                    # Sanitize assistant text to prevent model from learning bad tool call patterns
+                    text_parts.append(sanitize_tool_call_patterns(block_dict.get("text", "")))
                 elif block_dict.get("type") == "tool_use":
+                    # Skip suggestion-mode tool_use (pairs with filtered tool_result)
+                    if block_dict.get("id", "") in suggestion_tool_ids:
+                        continue
                     tool_calls.append({
                         "id": block_dict.get("id", ""),
                         "type": "function",
@@ -604,13 +822,15 @@ def convert_claude_to_openai(request: ClaudeMessagesRequest) -> OpenAIChatReques
                             "arguments": json.dumps(block_dict.get("input", {})),
                         },
                     })
-            openai_messages.append(
-                OpenAIMessage(
-                    role="assistant",
-                    content="\n".join(text_parts) if text_parts else None,
-                    tool_calls=tool_calls if tool_calls else None,
+            # Skip empty assistant messages (e.g., thinking-only blocks)
+            if text_parts or tool_calls:
+                openai_messages.append(
+                    OpenAIMessage(
+                        role="assistant",
+                        content="\n".join(text_parts) if text_parts else None,
+                        tool_calls=tool_calls if tool_calls else None,
+                    )
                 )
-            )
         else:
             text_content = convert_content_to_text(content)
             if role == "user":
@@ -625,44 +845,31 @@ def convert_claude_to_openai(request: ClaudeMessagesRequest) -> OpenAIChatReques
     max_output_tokens = request.max_tokens
     logger.info(f"max_tokens from client: {max_output_tokens}")
 
-    # Haiku is used by Claude Code for lightweight sub-tasks (file path extraction, etc.)
-    # Local LLMs waste tokens on these simple tasks, so we limit output and disable thinking.
-    is_haiku = "haiku" in request.model.lower()
-
     # Inject Japanese language reminder if the user's last message is in Japanese.
     # Local LLMs tend to drift to English due to the large English context (system prompt,
     # tool definitions, tool results). A short reminder right before generation is effective.
     if not is_haiku:
         _inject_language_reminder(openai_messages)
-        _inject_verification_reminder(openai_messages)
     if is_haiku:
         max_output_tokens = min(max_output_tokens, 500)
         logger.info(f"Haiku sub-task detected: max_tokens capped to {max_output_tokens}, thinking disabled")
 
-    # Determine enable_thinking based on client request and system prompt length
-    settings = get_settings()
-    client_thinking_enabled = (
-        request.thinking is not None
-        and request.thinking.get("type") == "enabled"
-    )
+    # Determine enable_thinking: always ON except for haiku (lightweight) requests
     if is_haiku:
         enable_thinking = False
-    elif client_thinking_enabled:
-        enable_thinking = True
     else:
-        enable_thinking = len(system_content) >= settings.thinking_threshold_chars
-    logger.info(
-        f"enable_thinking: {enable_thinking} "
-        f"(client_thinking: {client_thinking_enabled}, "
-        f"prompt: {len(system_content)} chars, threshold: {settings.thinking_threshold_chars})"
-    )
+        enable_thinking = True
+    logger.info(f"enable_thinking: {enable_thinking} (is_haiku: {is_haiku})")
 
-    # テキストベースのツール呼び出しを使用するため、vLLMにはツールを渡さない
-    # ツール形式はシステムプロンプトで指示済み
+    # Native tool calling via qwen3_coder parser (matches Nemotron's XML format)
+    openai_tools = convert_claude_tools_to_openai(request.tools) if request.tools and not is_haiku else None
+    openai_tool_choice = convert_claude_tool_choice_to_openai(request.tool_choice) if openai_tools else None
 
     return OpenAIChatRequest(
         model=vllm_model,
         messages=openai_messages,
+        tools=openai_tools,
+        tool_choice=openai_tool_choice,
         max_tokens=max_output_tokens,
         temperature=request.temperature,
         top_p=request.top_p,

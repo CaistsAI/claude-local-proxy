@@ -23,9 +23,7 @@ class Settings(BaseSettings):
     # Logging
     log_level: str = "debug"
 
-    # Thinking threshold: system prompt shorter than this disables thinking
-    # Lightweight tasks (topic classification etc.) have short prompts (~1.6K chars)
-    thinking_threshold_chars: int = 5000
+    # thinking_threshold_chars: removed - thinking is now always enabled except for haiku requests
 
     # Model mapping: Claude model name -> Backend model name
     # Default uses environment variable DEFAULT_VLLM_MODEL
