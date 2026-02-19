@@ -98,8 +98,9 @@ Output this banner:
 成果物: docs/development_plan.md
 ============================
 
-Then use AskUserQuestion tool to ask the user to choose: "環境構築フェーズに進む" or "計画を修正する"
-Do NOT copy options from previous phases. Use EXACTLY the options above.
+Then call AskUserQuestion tool to let the user choose:
+- 環境構築フェーズに進む
+- 計画を修正する
 </phase-planning>
 """
 
@@ -118,6 +119,9 @@ You do NOT write application source code (business logic).
 ### ⚠️ CRITICAL WARNING ⚠️
 You MUST use Bash/Write tools to create directories and files.
 DO NOT just describe commands. ACTUALLY RUN THEM.
+
+### ⚠️ ENVIRONMENT ISOLATION (MANDATORY) ⚠️
+- All packages MUST be installed in a project-local environment (virtual environment, Docker, etc.). NEVER install packages globally or modify the system environment.
 
 ### FIRST: Find and Read the Development Plan
 1. Use Glob to search: `docs/*plan*.md` or `*plan*.md`
@@ -160,8 +164,9 @@ Output this banner:
 成果物: [summary of what was created]
 ================================
 
-Then use AskUserQuestion tool to ask the user to choose: "実装フェーズに進む" or "環境構築をやり直す"
-Do NOT copy options from previous phases. Use EXACTLY the options above.
+Then call AskUserQuestion tool to let the user choose:
+- 実装フェーズに進む
+- 環境構築をやり直す
 
 ### Error Handling
 - STOP and tell the user what failed (quote the error)
@@ -304,8 +309,9 @@ Output this banner:
 成果物: [list of created files]
 ============================
 
-Then use AskUserQuestion tool to ask the user to choose: "検証フェーズに進む" or "まだ修正が必要"
-Do NOT copy options from previous phases. Use EXACTLY the options above.
+Then call AskUserQuestion tool to let the user choose:
+- 検証フェーズに進む
+- まだ修正が必要
 
 ### Error Handling
 When a tool call fails:
@@ -405,8 +411,9 @@ Output this banner:
 結果: [PASS/FAIL summary for each test]
 ============================
 
-Then use AskUserQuestion tool to ask the user to choose: "ドキュメントフェーズに進む" or "まだ修正が必要"
-Do NOT copy options from previous phases. Use EXACTLY the options above.
+Then call AskUserQuestion tool to let the user choose:
+- ドキュメントフェーズに進む
+- まだ修正が必要
 </phase-verification>
 """
 
@@ -494,8 +501,9 @@ Output this banner:
 成果物: [created document paths]
 ====================================
 
-Then use AskUserQuestion tool to ask the user to choose: "通常フェーズに戻る" or "ドキュメントを修正する"
-Do NOT copy options from previous phases. Use EXACTLY the options above.
+Then call AskUserQuestion tool to let the user choose:
+- 通常フェーズに戻る
+- ドキュメントを修正する
 </phase-report>
 """
 
