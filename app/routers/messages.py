@@ -31,7 +31,6 @@ from app.services.converter import (
     convert_openai_to_claude,
     generate_message_id,
     get_working_dir,
-    parse_tool_calls_from_response,
 )
 from app.services.vllm_client import get_vllm_client
 
@@ -42,12 +41,6 @@ class RepetitionDetector:
     """Detect token/pattern repetition in streaming output to prevent infinite loops."""
 
     def __init__(self, token_threshold: int = 10, pattern_threshold: int = 5, pattern_max_len: int = 30):
-        """
-        Args:
-            token_threshold: Trigger if the same token appears this many times consecutively.
-            pattern_threshold: Trigger if a short pattern repeats this many times.
-            pattern_max_len: Maximum pattern length to check for repetition.
-        """
         self.recent_tokens: list[str] = []
         self.recent_text = ""
         self.token_threshold = token_threshold
@@ -74,7 +67,6 @@ def _fill_missing_tool_params(tool_name: str, params: dict) -> tuple[str, dict]:
 
     if tool_name == "Task":
         if "description" not in params and "prompt" in params:
-            # Generate short description from first 5 words of prompt
             words = params["prompt"].split()[:5]
             params["description"] = " ".join(words)
         if "subagent_type" not in params:
@@ -118,10 +110,8 @@ def _fill_missing_tool_params(tool_name: str, params: dict) -> tuple[str, dict]:
     elif tool_name == "TaskOutput":
         if "task_id" not in params and "id" in params:
             params["task_id"] = params.pop("id")
-        # Ensure block is boolean
         if "block" in params and isinstance(params["block"], str):
             params["block"] = params["block"].lower() in ("true", "1", "yes")
-        # Ensure timeout is integer
         if "timeout" in params and isinstance(params["timeout"], str):
             try:
                 params["timeout"] = int(params["timeout"])
@@ -152,14 +142,25 @@ def _check_file_path_guard(tool_name: str, params: dict) -> str | None:
     fp = params.get("file_path", "")
     if not fp:
         return None
-    # Relative paths are OK (resolved by Claude Code within working_dir)
     if not fp.startswith("/"):
         return None
-    # Absolute paths must be within working_dir
     if fp.lower().startswith(working_dir.lower()):
         return None
     logger.warning(f"Path guard BLOCKED: {tool_name} {fp} is outside {working_dir}")
     return f"Error: file_path '{fp}' is outside working directory '{working_dir}'."
+
+
+def _emit_tool_call_events(tool_name, tool_id, params, current_block_index):
+    """Helper to build tool_use SSE events for a single tool call."""
+    events = []
+    events.append(("content_block_start", build_tool_use_block_start_event(
+        index=current_block_index, tool_id=tool_id, tool_name=tool_name,
+    )))
+    events.append(("content_block_delta", build_tool_use_delta_event(
+        index=current_block_index, partial_json=json.dumps(params),
+    )))
+    events.append(("content_block_stop", build_content_block_stop_event(index=current_block_index)))
+    return events
 
 
 router = APIRouter()
@@ -173,13 +174,11 @@ async def create_message(request: Request):
     Supports both streaming and non-streaming modes.
     """
     try:
-        # Parse request body
         body = await request.json()
         claude_request = ClaudeMessagesRequest(**body)
 
         logger.info(f"Received request for model: {claude_request.model}")
 
-        # Convert to OpenAI format
         openai_request = convert_claude_to_openai(claude_request)
 
         client = get_vllm_client()
@@ -223,8 +222,9 @@ async def stream_response(
     """
     Stream response in Claude SSE format.
 
-    Simple approach: buffer all text after </think>, parse tool calls at the end.
-    Tool calls via OpenAI native format are handled in real-time.
+    Text content is streamed directly. Tool calls arrive via OpenAI native
+    tool_calls in the delta and are emitted after the stream completes
+    (to apply auto-cd / path guard transforms).
     """
     import uuid
 
@@ -242,8 +242,6 @@ async def stream_response(
     think_buffer = ""
     thinking_token_count = 0
 
-    # Text buffer for detecting tool call tags (lookahead buffer)
-    text_buffer = ""
     # Whether we've started a text content block for incremental streaming
     text_block_started = False
 
@@ -251,14 +249,7 @@ async def stream_response(
     tool_calls: dict[int, dict[str, Any]] = {}
     finish_reason = None
 
-    # Possible tool call tag prefixes for lookahead detection
-    TOOL_TAG_PREFIXES = ("<tool_call>", "<function=")
-    TOOL_TAG_MAX_LEN = len("<tool_call>")  # longest prefix to buffer
-
-    # Haiku requests are for suggestions/autocomplete - don't parse tool calls
     is_haiku = "haiku" in claude_request.model.lower()
-    if is_haiku:
-        TOOL_TAG_PREFIXES = ()  # Disable tool call detection for suggestion mode
 
     # Repetition detection
     repetition_detector = RepetitionDetector()
@@ -286,7 +277,6 @@ async def stream_response(
                     output_tokens += 1
                     thinking_token_count += 1
 
-                    # Check for repetition in reasoning
                     if repetition_detector.check(reasoning_content):
                         logger.warning(
                             f"Repetition detected in reasoning at token {thinking_token_count}. "
@@ -315,9 +305,6 @@ async def stream_response(
                     output_tokens += 1
 
                     # Phase 1: Thinking phase (before </think>)
-                    # Also handles partial reasoning parser case where
-                    # reasoning_content captured only the first few tokens
-                    # and the rest of thinking arrives via content.
                     if not thinking_ended:
                         think_buffer += content
                         thinking_token_count += 1
@@ -327,7 +314,6 @@ async def stream_response(
                             thinking_part = parts[0]
                             text_part = parts[1] if len(parts) > 1 else ""
 
-                            # Emit any remaining thinking
                             if not thinking_block_started:
                                 event_data = build_thinking_block_start_event(index=current_block_index)
                                 yield {"event": "content_block_start", "data": json.dumps(event_data)}
@@ -340,7 +326,6 @@ async def stream_response(
                                 event_data = build_thinking_delta_event(new_thinking, index=current_block_index)
                                 yield {"event": "content_block_delta", "data": json.dumps(event_data)}
 
-                            # Close thinking block
                             if thinking_block_started:
                                 event_data = build_content_block_stop_event(index=current_block_index)
                                 yield {"event": "content_block_stop", "data": json.dumps(event_data)}
@@ -348,7 +333,15 @@ async def stream_response(
 
                             thinking_ended = True
                             think_buffer = ""
-                            text_buffer = text_part
+
+                            # Emit any text that came after </think> in the same chunk
+                            if text_part.strip():
+                                if not text_block_started:
+                                    event_data = build_content_block_start_event(index=current_block_index)
+                                    yield {"event": "content_block_start", "data": json.dumps(event_data)}
+                                    text_block_started = True
+                                event_data = build_content_block_delta_event(text_part, index=current_block_index)
+                                yield {"event": "content_block_delta", "data": json.dumps(event_data)}
                         else:
                             # Still in thinking, stream it
                             if not thinking_block_started:
@@ -359,9 +352,8 @@ async def stream_response(
                             event_data = build_thinking_delta_event(content, index=current_block_index)
                             yield {"event": "content_block_delta", "data": json.dumps(event_data)}
 
-                    # Phase 2: After thinking - incremental streaming with tool call detection
+                    # Phase 2: After thinking - stream text directly
                     else:
-                        # Check for repetition in text output
                         if repetition_detector.check(content):
                             logger.warning(
                                 f"Repetition detected in text output at token {output_tokens}. "
@@ -370,59 +362,12 @@ async def stream_response(
                             repetition_detected = True
                             break
 
-                        text_buffer += content
-
-                        # Try to flush safe text from buffer
-                        while text_buffer:
-                            # Check if buffer might be the start of a tool call tag
-                            might_be_tag = False
-                            for prefix in TOOL_TAG_PREFIXES:
-                                # If buffer is a prefix of a tag, wait for more data
-                                if prefix.startswith(text_buffer) and len(text_buffer) < len(prefix):
-                                    might_be_tag = True
-                                    break
-                                # If buffer contains a complete tag start, stop flushing
-                                if prefix in text_buffer:
-                                    # Flush text before the tag
-                                    tag_pos = text_buffer.find(prefix)
-                                    if tag_pos > 0:
-                                        flush_text = text_buffer[:tag_pos]
-                                        text_buffer = text_buffer[tag_pos:]
-                                        if not text_block_started:
-                                            event_data = build_content_block_start_event(index=current_block_index)
-                                            yield {"event": "content_block_start", "data": json.dumps(event_data)}
-                                            text_block_started = True
-                                        event_data = build_content_block_delta_event(flush_text, index=current_block_index)
-                                        yield {"event": "content_block_delta", "data": json.dumps(event_data)}
-                                    # Buffer now starts with a tool tag - hold it for end-of-stream parsing
-                                    might_be_tag = True
-                                    break
-
-                            if might_be_tag:
-                                break
-
-                            # Buffer doesn't look like a tag start - check for '<' that could begin one
-                            lt_pos = text_buffer.find("<")
-                            if lt_pos < 0:
-                                # No '<' at all - safe to flush entire buffer
-                                flush_text = text_buffer
-                                text_buffer = ""
-                            elif lt_pos > 0:
-                                # Flush up to the '<'
-                                flush_text = text_buffer[:lt_pos]
-                                text_buffer = text_buffer[lt_pos:]
-                            else:
-                                # Starts with '<' but not a known prefix - flush just the '<'
-                                flush_text = "<"
-                                text_buffer = text_buffer[1:]
-
-                            if flush_text:
-                                if not text_block_started:
-                                    event_data = build_content_block_start_event(index=current_block_index)
-                                    yield {"event": "content_block_start", "data": json.dumps(event_data)}
-                                    text_block_started = True
-                                event_data = build_content_block_delta_event(flush_text, index=current_block_index)
-                                yield {"event": "content_block_delta", "data": json.dumps(event_data)}
+                        if not text_block_started:
+                            event_data = build_content_block_start_event(index=current_block_index)
+                            yield {"event": "content_block_start", "data": json.dumps(event_data)}
+                            text_block_started = True
+                        event_data = build_content_block_delta_event(content, index=current_block_index)
+                        yield {"event": "content_block_delta", "data": json.dumps(event_data)}
 
                 # Handle OpenAI native tool_calls (skip for suggestion mode)
                 # Buffer only - emit after stream completes (to apply auto-cd / path guard)
@@ -453,8 +398,6 @@ async def stream_response(
             if "usage" in chunk:
                 usage = chunk["usage"]
                 # Inflate input_tokens to trigger Claude Code's compacting earlier.
-                # Local 3B models degrade at large contexts; Claude Code thinks
-                # it's talking to a 200K model and won't compact otherwise.
                 input_tokens = usage.get("prompt_tokens", input_tokens) * 2
                 output_tokens = usage.get("completion_tokens", output_tokens)
 
@@ -465,7 +408,6 @@ async def stream_response(
                 yield {"event": "content_block_stop", "data": json.dumps(event_data)}
                 current_block_index += 1
             elif current_block_index == 0:
-                # No content emitted yet - emit empty text block
                 event_data = build_content_block_start_event(index=0)
                 yield {"event": "content_block_start", "data": json.dumps(event_data)}
                 event_data = build_content_block_stop_event(index=0)
@@ -492,6 +434,13 @@ async def stream_response(
             yield {"event": "content_block_stop", "data": json.dumps(event_data)}
             current_block_index += 1
 
+        # Close open text block before emitting tool calls
+        if text_block_started:
+            event_data = build_content_block_stop_event(index=current_block_index)
+            yield {"event": "content_block_stop", "data": json.dumps(event_data)}
+            current_block_index += 1
+            text_block_started = False
+
         # Emit buffered OpenAI native tool_calls with transforms (auto-cd, path guard)
         streamed_tools = []
         for tc_index in sorted(tool_calls):
@@ -503,13 +452,11 @@ async def stream_response(
             except json.JSONDecodeError:
                 params = {}
 
-            # Apply auto-cd and param fixes
             tool_name, params = _fill_missing_tool_params(tool_name, params)
 
-            # Path guard: block Write/Edit outside working directory
             path_error = _check_file_path_guard(tool_name, params)
             if path_error:
-                logger.warning(f"Path guard blocked (native): {tool_name}")
+                logger.warning(f"Path guard blocked: {tool_name}")
                 event_data = build_content_block_start_event(index=current_block_index)
                 yield {"event": "content_block_start", "data": json.dumps(event_data)}
                 event_data = build_content_block_delta_event(path_error, index=current_block_index)
@@ -519,166 +466,12 @@ async def stream_response(
                 current_block_index += 1
                 continue
 
-            logger.info(f"Native tool call: {tool_name}({params})")
+            logger.info(f"Tool call: {tool_name}({params})")
             streamed_tools.append({"name": tool_name})
 
-            event_data = build_tool_use_block_start_event(
-                index=current_block_index, tool_id=tool_id, tool_name=tool_name,
-            )
-            yield {"event": "content_block_start", "data": json.dumps(event_data)}
-            event_data = build_tool_use_delta_event(
-                index=current_block_index, partial_json=json.dumps(params),
-            )
-            yield {"event": "content_block_delta", "data": json.dumps(event_data)}
-            event_data = build_content_block_stop_event(index=current_block_index)
-            yield {"event": "content_block_stop", "data": json.dumps(event_data)}
+            for event_name, event_data in _emit_tool_call_events(tool_name, tool_id, params, current_block_index):
+                yield {"event": event_name, "data": json.dumps(event_data)}
             current_block_index += 1
-
-        # Parse any remaining text_buffer for tool calls
-        logger.info(f"remaining text_buffer ({len(text_buffer)} chars): {repr(text_buffer[:500])}")
-        if text_buffer.strip():
-            if is_haiku:
-                # For suggestion mode, emit remaining text as-is (no tool parsing)
-                if not text_block_started:
-                    event_data = build_content_block_start_event(index=current_block_index)
-                    yield {"event": "content_block_start", "data": json.dumps(event_data)}
-                    text_block_started = True
-                event_data = build_content_block_delta_event(text_buffer, index=current_block_index)
-                yield {"event": "content_block_delta", "data": json.dumps(event_data)}
-                event_data = build_content_block_stop_event(index=current_block_index)
-                yield {"event": "content_block_stop", "data": json.dumps(event_data)}
-                current_block_index += 1
-                text_block_started = False
-            else:
-                # Close the text block before emitting tool calls
-                if text_block_started:
-                    event_data = build_content_block_stop_event(index=current_block_index)
-                    yield {"event": "content_block_stop", "data": json.dumps(event_data)}
-                    current_block_index += 1
-                    text_block_started = False
-
-                # Extract tool calls from remaining buffer
-                remaining = text_buffer
-                while True:
-                    # Find tool call start
-                    tool_start = -1
-                    if "<tool_call>" in remaining:
-                        tool_start = remaining.find("<tool_call>")
-                    elif "<function=" in remaining:
-                        tool_start = remaining.find("<function=")
-
-                    if tool_start < 0:
-                        break
-
-                    # Emit text before tool call
-                    pre_text = remaining[:tool_start].strip()
-                    if pre_text:
-                        pre_text = re.sub(r'</?\s*think\s*>', '', pre_text).strip()
-                        if pre_text:
-                            event_data = build_content_block_start_event(index=current_block_index)
-                            yield {"event": "content_block_start", "data": json.dumps(event_data)}
-                            event_data = build_content_block_delta_event(pre_text, index=current_block_index)
-                            yield {"event": "content_block_delta", "data": json.dumps(event_data)}
-                            event_data = build_content_block_stop_event(index=current_block_index)
-                            yield {"event": "content_block_stop", "data": json.dumps(event_data)}
-                            current_block_index += 1
-
-                    # Find tool call end
-                    if remaining[tool_start:].startswith("<tool_call>"):
-                        end_marker = "</tool_call>"
-                        search_start = tool_start + len("<tool_call>")
-                    else:
-                        end_marker = "</function>"
-                        search_start = tool_start
-
-                    end_idx = remaining.find(end_marker, search_start)
-                    if end_idx < 0:
-                        break  # Incomplete tool call
-
-                    tool_text = remaining[tool_start:end_idx + len(end_marker)]
-
-                    # Parse tool name and params
-                    name_match = re.search(r'<function=(\w+)>', tool_text)
-                    if name_match:
-                        tool_name = name_match.group(1)
-                        tool_id = f"toolu_{uuid.uuid4().hex[:24]}"
-
-                        # Parse parameters
-                        params = {}
-                        for match in re.finditer(r'<parameter=(\w+)>\s*(.*?)\s*</parameter>', tool_text, re.DOTALL):
-                            param_name = match.group(1)
-                            param_value = match.group(2).strip()
-                            if param_value == "True":
-                                params[param_name] = True
-                            elif param_value == "False":
-                                params[param_name] = False
-                            elif param_value == "None":
-                                params[param_name] = None
-                            else:
-                                # Keep 'content' and 'file_path' as strings (for Write/Edit tools)
-                                if param_name in ("content", "file_path", "old_string", "new_string"):
-                                    params[param_name] = param_value
-                                else:
-                                    try:
-                                        params[param_name] = json.loads(param_value)
-                                    except json.JSONDecodeError:
-                                        params[param_name] = param_value
-
-                        tool_name, params = _fill_missing_tool_params(tool_name, params)
-
-                        # Path guard: block Write/Edit outside working directory
-                        path_error = _check_file_path_guard(tool_name, params)
-                        if path_error:
-                            logger.warning(f"Path guard blocked: {tool_name}")
-                            event_data = build_content_block_start_event(index=current_block_index)
-                            yield {"event": "content_block_start", "data": json.dumps(event_data)}
-                            event_data = build_content_block_delta_event(path_error, index=current_block_index)
-                            yield {"event": "content_block_delta", "data": json.dumps(event_data)}
-                            event_data = build_content_block_stop_event(index=current_block_index)
-                            yield {"event": "content_block_stop", "data": json.dumps(event_data)}
-                            current_block_index += 1
-                            remaining = remaining[end_idx + len(end_marker):]
-                            if end_marker == "</function>":
-                                remaining = re.sub(r'^\s*</tool_call>', '', remaining)
-                            continue
-
-                        logger.info(f"Tool call: {tool_name}({params})")
-
-                        event_data = build_tool_use_block_start_event(
-                            index=current_block_index, tool_id=tool_id, tool_name=tool_name,
-                        )
-                        yield {"event": "content_block_start", "data": json.dumps(event_data)}
-                        event_data = build_tool_use_delta_event(
-                            index=current_block_index, partial_json=json.dumps(params),
-                        )
-                        yield {"event": "content_block_delta", "data": json.dumps(event_data)}
-                        event_data = build_content_block_stop_event(index=current_block_index)
-                        yield {"event": "content_block_stop", "data": json.dumps(event_data)}
-                        current_block_index += 1
-                        streamed_tools.append({"name": tool_name})
-
-                    remaining = remaining[end_idx + len(end_marker):]
-                    if end_marker == "</function>":
-                        remaining = re.sub(r'^\s*</tool_call>', '', remaining)
-
-                # Emit remaining text after all tool calls
-                final_text = remaining.strip()
-                final_text = re.sub(r'</?(?:tool_call|function|parameter|think)[^>]*>', '', final_text).strip()
-                if final_text:
-                    event_data = build_content_block_start_event(index=current_block_index)
-                    yield {"event": "content_block_start", "data": json.dumps(event_data)}
-                    event_data = build_content_block_delta_event(final_text, index=current_block_index)
-                    yield {"event": "content_block_delta", "data": json.dumps(event_data)}
-                    event_data = build_content_block_stop_event(index=current_block_index)
-                    yield {"event": "content_block_stop", "data": json.dumps(event_data)}
-                    current_block_index += 1
-        else:
-            # No tool calls in buffer - just close the text block
-            if text_block_started:
-                event_data = build_content_block_stop_event(index=current_block_index)
-                yield {"event": "content_block_stop", "data": json.dumps(event_data)}
-                current_block_index += 1
-                text_block_started = False
 
         # If only thinking was emitted (no text or tool_use), retry with thinking disabled
         has_text_or_tool = text_block_started or streamed_tools or tool_calls
@@ -688,7 +481,6 @@ async def stream_response(
                 f"Retrying with enable_thinking=False."
             )
 
-            # Retry with thinking disabled - buffer all content then parse for tool calls
             retry_request = openai_request.model_copy(
                 update={"chat_template_kwargs": {"enable_thinking": False}}
             )
@@ -701,7 +493,6 @@ async def stream_response(
                         retry_content = retry_delta.get("content", "")
                         if retry_content:
                             retry_buffer += retry_content
-                        # Accumulate native tool_calls
                         for tc_delta in retry_delta.get("tool_calls", []):
                             tc_idx = tc_delta.get("index", 0)
                             if tc_idx not in retry_native_tool_calls:
@@ -720,19 +511,14 @@ async def stream_response(
             retry_buffer = re.sub(r'<think>.*?</think>', '', retry_buffer, flags=re.DOTALL).strip()
 
             if retry_native_tool_calls:
-                # Native tool_calls found - emit them directly
                 logger.info(f"Retry produced {len(retry_native_tool_calls)} native tool call(s).")
-                # Emit any text content first, but strip JSON noise that duplicates tool call params.
-                # The model often outputs tool call parameters as both text AND native tool_call,
-                # causing duplicate display (e.g., AskUserQuestion JSON + selection UI).
+                # Emit text content first, stripping JSON noise that duplicates tool call params
                 if retry_buffer:
                     brace_idx = retry_buffer.find('{')
                     if brace_idx >= 0:
                         cleaned = retry_buffer[:brace_idx]
-                        # Also strip markdown code block markers that precede JSON
                         cleaned = re.sub(r'```(?:json)?\s*$', '', cleaned)
                         retry_buffer = cleaned.strip()
-                        logger.info(f"Stripped JSON noise from retry text, remaining: {len(retry_buffer)} chars")
                 if retry_buffer:
                     event_data = build_content_block_start_event(index=current_block_index)
                     yield {"event": "content_block_start", "data": json.dumps(event_data)}
@@ -741,7 +527,7 @@ async def stream_response(
                     event_data = build_content_block_stop_event(index=current_block_index)
                     yield {"event": "content_block_stop", "data": json.dumps(event_data)}
                     current_block_index += 1
-                # Emit each tool call with transforms (auto-cd, path guard)
+                # Emit each tool call
                 for tc_idx in sorted(retry_native_tool_calls):
                     tc_data = retry_native_tool_calls[tc_idx]
                     tool_name = tc_data["name"]
@@ -755,7 +541,7 @@ async def stream_response(
 
                     path_error = _check_file_path_guard(tool_name, params)
                     if path_error:
-                        logger.warning(f"Path guard blocked (retry native): {tool_name}")
+                        logger.warning(f"Path guard blocked (retry): {tool_name}")
                         event_data = build_content_block_start_event(index=current_block_index)
                         yield {"event": "content_block_start", "data": json.dumps(event_data)}
                         event_data = build_content_block_delta_event(path_error, index=current_block_index)
@@ -765,135 +551,23 @@ async def stream_response(
                         current_block_index += 1
                         continue
 
-                    logger.info(f"Retry native tool call: {tool_name}({params})")
-                    event_data = build_tool_use_block_start_event(
-                        index=current_block_index, tool_id=tool_id, tool_name=tool_name,
-                    )
-                    yield {"event": "content_block_start", "data": json.dumps(event_data)}
-                    event_data = build_tool_use_delta_event(
-                        index=current_block_index, partial_json=json.dumps(params),
-                    )
-                    yield {"event": "content_block_delta", "data": json.dumps(event_data)}
-                    event_data = build_content_block_stop_event(index=current_block_index)
-                    yield {"event": "content_block_stop", "data": json.dumps(event_data)}
+                    logger.info(f"Retry tool call: {tool_name}({params})")
+                    for event_name, event_data in _emit_tool_call_events(tool_name, tool_id, params, current_block_index):
+                        yield {"event": event_name, "data": json.dumps(event_data)}
                     current_block_index += 1
                     streamed_tools.append({"name": tool_name})
                 logger.info("Retry with thinking disabled succeeded (native tool_calls).")
             elif retry_buffer:
-                logger.info(f"Retry produced {len(retry_buffer)} chars. Parsing for tool calls.")
-                # Reuse text_buffer and let the existing tool call parsing handle it
-                text_buffer = retry_buffer
-                # Re-run tool call parsing on retry buffer
-                remaining = text_buffer
-                has_tool = "<tool_call>" in remaining or "<function=" in remaining
-                if has_tool:
-                    while True:
-                        tool_start = -1
-                        if "<tool_call>" in remaining:
-                            tool_start = remaining.find("<tool_call>")
-                        elif "<function=" in remaining:
-                            tool_start = remaining.find("<function=")
-                        if tool_start < 0:
-                            break
-                        pre_text = remaining[:tool_start].strip()
-                        if pre_text:
-                            pre_text = re.sub(r'</?\s*think\s*>', '', pre_text).strip()
-                            if pre_text:
-                                event_data = build_content_block_start_event(index=current_block_index)
-                                yield {"event": "content_block_start", "data": json.dumps(event_data)}
-                                event_data = build_content_block_delta_event(pre_text, index=current_block_index)
-                                yield {"event": "content_block_delta", "data": json.dumps(event_data)}
-                                event_data = build_content_block_stop_event(index=current_block_index)
-                                yield {"event": "content_block_stop", "data": json.dumps(event_data)}
-                                current_block_index += 1
-                        if remaining[tool_start:].startswith("<tool_call>"):
-                            end_marker = "</tool_call>"
-                            search_start = tool_start + len("<tool_call>")
-                        else:
-                            end_marker = "</function>"
-                            search_start = tool_start
-                        end_idx = remaining.find(end_marker, search_start)
-                        if end_idx < 0:
-                            break
-                        tool_text = remaining[tool_start:end_idx + len(end_marker)]
-                        name_match = re.search(r'<function=(\w+)>', tool_text)
-                        if name_match:
-                            tool_name = name_match.group(1)
-                            tool_id = f"toolu_{uuid.uuid4().hex[:24]}"
-                            params = {}
-                            for match in re.finditer(r'<parameter=(\w+)>\s*(.*?)\s*</parameter>', tool_text, re.DOTALL):
-                                param_name = match.group(1)
-                                param_value = match.group(2).strip()
-                                if param_value == "True":
-                                    params[param_name] = True
-                                elif param_value == "False":
-                                    params[param_name] = False
-                                elif param_value == "None":
-                                    params[param_name] = None
-                                elif param_name in ("content", "file_path", "old_string", "new_string"):
-                                    params[param_name] = param_value
-                                else:
-                                    try:
-                                        params[param_name] = json.loads(param_value)
-                                    except json.JSONDecodeError:
-                                        params[param_name] = param_value
-                            tool_name, params = _fill_missing_tool_params(tool_name, params)
-
-                            # Path guard: block Write/Edit outside working directory
-                            path_error = _check_file_path_guard(tool_name, params)
-                            if path_error:
-                                logger.warning(f"Path guard blocked (retry): {tool_name}")
-                                event_data = build_content_block_start_event(index=current_block_index)
-                                yield {"event": "content_block_start", "data": json.dumps(event_data)}
-                                event_data = build_content_block_delta_event(path_error, index=current_block_index)
-                                yield {"event": "content_block_delta", "data": json.dumps(event_data)}
-                                event_data = build_content_block_stop_event(index=current_block_index)
-                                yield {"event": "content_block_stop", "data": json.dumps(event_data)}
-                                current_block_index += 1
-                                remaining = remaining[end_idx + len(end_marker):]
-                                if end_marker == "</function>":
-                                    remaining = re.sub(r'^\s*</tool_call>', '', remaining)
-                                continue
-
-                            logger.info(f"Retry tool call: {tool_name}({params})")
-                            event_data = build_tool_use_block_start_event(
-                                index=current_block_index, tool_id=tool_id, tool_name=tool_name,
-                            )
-                            yield {"event": "content_block_start", "data": json.dumps(event_data)}
-                            event_data = build_tool_use_delta_event(
-                                index=current_block_index, partial_json=json.dumps(params),
-                            )
-                            yield {"event": "content_block_delta", "data": json.dumps(event_data)}
-                            event_data = build_content_block_stop_event(index=current_block_index)
-                            yield {"event": "content_block_stop", "data": json.dumps(event_data)}
-                            current_block_index += 1
-                            streamed_tools.append({"name": tool_name})
-                        remaining = remaining[end_idx + len(end_marker):]
-                        if end_marker == "</function>":
-                            remaining = re.sub(r'^\s*</tool_call>', '', remaining)
-                    # Emit remaining text after tool calls
-                    final_text = remaining.strip()
-                    final_text = re.sub(r'</?(?:tool_call|function|parameter|think)[^>]*>', '', final_text).strip()
-                    if final_text:
-                        event_data = build_content_block_start_event(index=current_block_index)
-                        yield {"event": "content_block_start", "data": json.dumps(event_data)}
-                        event_data = build_content_block_delta_event(final_text, index=current_block_index)
-                        yield {"event": "content_block_delta", "data": json.dumps(event_data)}
-                        event_data = build_content_block_stop_event(index=current_block_index)
-                        yield {"event": "content_block_stop", "data": json.dumps(event_data)}
-                        current_block_index += 1
-                else:
-                    # No tool calls - emit as text
-                    event_data = build_content_block_start_event(index=current_block_index)
-                    yield {"event": "content_block_start", "data": json.dumps(event_data)}
-                    event_data = build_content_block_delta_event(retry_buffer, index=current_block_index)
-                    yield {"event": "content_block_delta", "data": json.dumps(event_data)}
-                    event_data = build_content_block_stop_event(index=current_block_index)
-                    yield {"event": "content_block_stop", "data": json.dumps(event_data)}
-                    current_block_index += 1
+                logger.info(f"Retry produced {len(retry_buffer)} chars of text.")
+                event_data = build_content_block_start_event(index=current_block_index)
+                yield {"event": "content_block_start", "data": json.dumps(event_data)}
+                event_data = build_content_block_delta_event(retry_buffer, index=current_block_index)
+                yield {"event": "content_block_delta", "data": json.dumps(event_data)}
+                event_data = build_content_block_stop_event(index=current_block_index)
+                yield {"event": "content_block_stop", "data": json.dumps(event_data)}
+                current_block_index += 1
                 logger.info("Retry with thinking disabled succeeded.")
             else:
-                # Retry also failed - emit empty text block as last resort
                 logger.warning("Retry with thinking disabled also produced no content. Emitting empty text block.")
                 event_data = build_content_block_start_event(index=current_block_index)
                 yield {"event": "content_block_start", "data": json.dumps(event_data)}
@@ -950,10 +624,8 @@ async def count_tokens(request: Request):
         body = await request.json()
         count_request = CountTokensRequest(**body)
 
-        # Count tokens using simple approximation
         total_text = ""
 
-        # Add system prompt
         if count_request.system:
             if isinstance(count_request.system, str):
                 total_text += count_request.system
@@ -962,7 +634,6 @@ async def count_tokens(request: Request):
                     if item.get("type") == "text":
                         total_text += item.get("text", "")
 
-        # Add messages
         for msg in count_request.messages:
             if isinstance(msg, dict):
                 content = msg.get("content", "")
@@ -978,7 +649,6 @@ async def count_tokens(request: Request):
                     elif hasattr(block, "type") and block.type == "text":
                         total_text += block.text
 
-        # Add tools
         if count_request.tools:
             for tool in count_request.tools:
                 if isinstance(tool, dict):
@@ -988,7 +658,6 @@ async def count_tokens(request: Request):
                     total_text += tool.name
                     total_text += tool.description
 
-        # Approximate token count (roughly 4 chars per token)
         try:
             import tiktoken
             encoding = tiktoken.get_encoding("cl100k_base")

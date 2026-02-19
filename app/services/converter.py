@@ -147,13 +147,11 @@ def _inject_error_reminder(content: str) -> str:
     """
     If a tool result contains error indicators (build errors, runtime errors),
     append a reminder telling the LLM to re-read the actual file before fixing.
-    This prevents the LLM from relying on cached/memorized file contents.
     """
     import re
 
     content_lower = content.lower()
 
-    # Check for error indicators
     has_error = any(keyword in content_lower for keyword in [
         "error:", "error during build", "build failed",
         "failed to compile", "syntaxerror", "typeerror",
@@ -161,7 +159,6 @@ def _inject_error_reminder(content: str) -> str:
         "expected", "unterminated",
     ])
 
-    # Check for file references (e.g., "Dashboard.tsx:53:10")
     has_file_ref = bool(re.search(r'\.\w{2,4}:\d+', content))
 
     if has_error and has_file_ref:
@@ -186,10 +183,8 @@ def _contains_japanese(text: str) -> bool:
 def _inject_language_reminder(openai_messages: list) -> None:
     """
     If the last user message contains Japanese, append a short system reminder
-    to respond in Japanese. This prevents the LLM from drifting to English
-    due to the large English context (system prompt, tool definitions, etc.).
+    to respond in Japanese.
     """
-    # Find the last user message
     last_user_text = ""
     for msg in reversed(openai_messages):
         role = msg.role if hasattr(msg, 'role') else msg.get('role', '')
@@ -209,9 +204,6 @@ def _inject_language_reminder(openai_messages: list) -> None:
 def _find_tool_info_by_id(messages: list, tool_use_id: str) -> dict | None:
     """
     Find tool_use information (name, input) from message history by tool_use_id.
-
-    Returns:
-        dict with 'name' and 'input' keys, or None if not found
     """
     for msg in messages:
         if isinstance(msg, dict):
@@ -237,15 +229,6 @@ def _find_tool_info_by_id(messages: list, tool_use_id: str) -> dict | None:
 def _format_tool_result_with_tag(tool_name: str, tool_input: dict, result: str) -> str:
     """
     Format tool result with execution tracking tags.
-
-    This helps the LLM distinguish between described actions and actually executed actions.
-
-    Tags:
-    - [BASH_EXECUTED] for Bash commands
-    - [FILE_WRITTEN] for Write operations
-    - [FILE_EDITED] for Edit operations
-    - [FILE_READ] for Read operations
-    - [SEARCH_EXECUTED] for Glob/Grep operations
     """
     if tool_name == "Bash":
         command = tool_input.get("command", "")
@@ -258,10 +241,8 @@ Result:
     elif tool_name == "Write":
         file_path = tool_input.get("file_path", "")
         content = tool_input.get("content", "")
-        # Ensure content is a string before slicing
         if not isinstance(content, str):
             content = str(content)
-        # Show first 500 chars of content to avoid huge messages
         content_preview = content[:500] + ("..." if len(content) > 500 else "")
         return f"""[FILE_WRITTEN]
 Path: {file_path}
@@ -299,38 +280,11 @@ Result:
 [/SEARCH_EXECUTED]"""
 
     else:
-        # For other tools, use generic tag
         return f"""[TOOL_EXECUTED: {tool_name}]
 Input: {json.dumps(tool_input, ensure_ascii=False)[:300]}
 Result:
 {result}
 [/TOOL_EXECUTED]"""
-
-
-def sanitize_tool_call_patterns(text: str) -> str:
-    """
-    Sanitize tool call patterns in user input to prevent prompt injection.
-
-    If user input contains patterns like <function=Read> or <tool_call>,
-    Nemotron may echo them back in its output, causing the proxy to
-    misparse them as actual tool calls. This function escapes such
-    patterns by inserting zero-width spaces to break the pattern match
-    while preserving readability for the LLM.
-    """
-    # Escape patterns that the output parser uses for tool call detection
-    # (see routers/messages.py: "<tool_call>", "<function=", "</function>",
-    #  "<parameter=", "</parameter>")
-    # Also escape <tools> tags that the model sometimes uses for tool calls
-    # (these pollute conversation history and teach the model bad patterns)
-    text = text.replace('<tools>', '<\u200btools>')
-    text = text.replace('</tools>', '</\u200btools>')
-    text = text.replace('<function=', '<\u200bfunction=')
-    text = text.replace('</function>', '</\u200bfunction>')
-    text = text.replace('<tool_call>', '<\u200btool_call>')
-    text = text.replace('</tool_call>', '</\u200btool_call>')
-    text = text.replace('<parameter=', '<\u200bparameter=')
-    text = text.replace('</parameter>', '</\u200bparameter>')
-    return text
 
 
 def convert_content_to_text(content: str | list[ContentBlock]) -> str:
@@ -345,12 +299,10 @@ def convert_content_to_text(content: str | list[ContentBlock]) -> str:
             if block_type == "text":
                 text_parts.append(block.get("text", ""))
             elif block_type == "tool_use":
-                # Convert tool_use to text representation
                 tool_name = block.get("name", "unknown")
                 tool_input = block.get("input", {})
                 text_parts.append(f"[Tool Call: {tool_name}]\n{json.dumps(tool_input, indent=2)}")
             elif block_type == "tool_result":
-                # Convert tool_result to text representation
                 tool_content = block.get("content", "")
                 if isinstance(tool_content, list):
                     tool_content = " ".join(
@@ -438,7 +390,6 @@ def _extract_environment_info(system_content: str) -> dict:
     if m:
         info['branch'] = m.group(1)
 
-    # Extract git status block (from "Status:" to next blank line or section)
     m = re.search(r'Status:\n((?:.*\n)*?)(?:\n(?=[A-Z])|\Z)', system_content)
     if m:
         info['git_status'] = m.group(1).strip()
@@ -447,7 +398,7 @@ def _extract_environment_info(system_content: str) -> dict:
 
 
 def _build_slim_native_prompt(env_info: dict) -> str:
-    """Build a slim replacement for the native system prompt (~2000 chars)."""
+    """Build a slim replacement for the native system prompt."""
     lines = [
         "# Environment",
     ]
@@ -490,11 +441,6 @@ def _build_slim_native_prompt(env_info: dict) -> str:
     lines.append("Task tool returns result directly. NEVER call TaskOutput after Task.")
     lines.append("TaskOutput is ONLY for Bash(run_in_background=true).")
     lines.append("")
-    lines.append("# AskUserQuestion")
-    lines.append("Call AskUserQuestion with this exact parameter structure:")
-    lines.append('questions: [{"question": "Choose next step", "header": "Next", "options": [{"label": "Option A", "description": "Do A"}, {"label": "Option B", "description": "Do B"}], "multiSelect": false}]')
-    lines.append("Do NOT output AskUserQuestion as text or JSON. Call it as a tool.")
-    lines.append("")
     lines.append("# Tool Rejection")
     lines.append("If a tool call is rejected, retry with corrected parameters or ask user.")
     lines.append("When instructed to save to a file, use Write tool. Do NOT just output the content as text.")
@@ -516,7 +462,6 @@ def _patch_task_instructions(system_content: str) -> str:
     """
     import re
 
-    # Replace the misleading "agent is done" paragraph
     system_content = re.sub(
         r'When the agent is done, it will return a single message back to you.*?'
         r'You can use this ID to resume the agent later if needed for follow-up work\.',
@@ -528,7 +473,6 @@ def _patch_task_instructions(system_content: str) -> str:
         flags=re.DOTALL,
     )
 
-    # Also patch TaskOutput description to clarify when to use it
     system_content = re.sub(
         r'(Retrieves output from a running or completed task)',
         r'\1. IMPORTANT: Only use this tool for tasks started with run_in_background=true. '
@@ -539,86 +483,11 @@ def _patch_task_instructions(system_content: str) -> str:
     return system_content
 
 
-def build_tool_instructions(tools: list | None) -> str:
-    """ツールがある場合、モデルに出力形式を指示するプロンプトを生成"""
-    if not tools:
-        return ""
-
-    # ツール名一覧をログ出力
-    tool_names = [t.get("name", "") if isinstance(t, dict) else t.name for t in tools]
-    logger.info(f"Available tools ({len(tool_names)}): {tool_names}")
-
-    tool_descriptions = []
-    for tool in tools:
-        if isinstance(tool, dict):
-            name = tool.get("name", "")
-            description = tool.get("description", "")
-            input_schema = tool.get("input_schema", {})
-        else:
-            name = tool.name
-            description = tool.description
-            input_schema = tool.input_schema
-
-        # パラメータの説明を生成
-        params = input_schema.get("properties", {})
-        required = input_schema.get("required", [])
-        param_list = []
-        for param_name, param_info in params.items():
-            req_mark = "(required)" if param_name in required else "(optional)"
-            param_list.append(f"  - {param_name}: {param_info.get('description', '')} {req_mark}")
-
-        tool_descriptions.append(f"- {name}: {description}\n" + "\n".join(param_list))
-
-    instructions = """
-
-[Tool Usage Instructions]
-When you need to use a tool, output it in the following format:
-<tool_call><function=ToolName><parameter=param_name>value</parameter></function></tool_call>
-
-CRITICAL: Only use the parameter names listed below. Do NOT use parameter names from other systems (e.g., view_range, cmd, path). Unknown parameters cause errors.
-
-Available tools:
-""" + "\n".join(tool_descriptions) + """
-
-Examples:
-
-Read a file:
-<tool_call><function=Read><parameter=file_path>/path/to/file.txt</parameter></function></tool_call>
-
-Read with line range (Read DOES support offset and limit parameters):
-<tool_call><function=Read><parameter=file_path>/path/to/file.txt</parameter><parameter=offset>100</parameter><parameter=limit>50</parameter></function></tool_call>
-
-IMPORTANT: When debugging a build error at line N, ALWAYS use Read with offset=N-5 and limit=10 to see the actual file content around the error.
-
-Edit a file (old_string and new_string are BOTH required):
-<tool_call><function=Edit><parameter=file_path>/path/to/file.txt</parameter><parameter=old_string>old text here</parameter><parameter=new_string>new text here</parameter></function></tool_call>
-
-Delete text (use empty new_string):
-<tool_call><function=Edit><parameter=file_path>/path/to/file.txt</parameter><parameter=old_string>text to delete</parameter><parameter=new_string></parameter></function></tool_call>
-
-Search files by name:
-<tool_call><function=Glob><parameter=pattern>**/*.py</parameter></function></tool_call>
-
-Search file contents:
-<tool_call><function=Grep><parameter=pattern>def main</parameter><parameter=path>/path/to/project</parameter></function></tool_call>
-
-Run a command:
-<tool_call><function=Bash><parameter=command>ls -la</parameter></function></tool_call>
-
-Write a file:
-<tool_call><function=Write><parameter=file_path>/path/to/file.txt</parameter><parameter=content>file content here</parameter></function></tool_call>
-
-Important: Output the tool_call tag AFTER your thinking (after </think>), not inside the thinking block.
-"""
-    return instructions
-
-
 def convert_claude_to_openai(request: ClaudeMessagesRequest) -> OpenAIChatRequest:
     """Convert Claude messages request to OpenAI chat request."""
     openai_messages: list[OpenAIMessage] = []
 
     # Handle system message
-    # 元のシステムプロンプトを保持（ツール定義など重要な情報が含まれる）
     system_content = ""
     if request.system:
         if isinstance(request.system, str):
@@ -670,9 +539,6 @@ def convert_claude_to_openai(request: ClaudeMessagesRequest) -> OpenAIChatReques
         logger.info(f"MSG[{idx}] role={_role} {_preview}")
 
     # Pre-scan: find tool_use_ids from suggestion mode (unexecuted tool calls).
-    # Claude Code sends haiku requests for suggestions; when the proxy returns tool_use,
-    # Claude Code doesn't execute them and returns "No tools needed for suggestion".
-    # These contaminate the conversation history, so we filter them out.
     suggestion_tool_ids = set()
     for msg in request.messages:
         if isinstance(msg, dict):
@@ -700,24 +566,14 @@ def convert_claude_to_openai(request: ClaudeMessagesRequest) -> OpenAIChatReques
 
 
     if is_haiku:
-        # Haiku requests are for suggestions/autocomplete.
-        # Don't inject phase prompts or tool instructions to:
-        # 1. Reduce context size (save vLLM tokens)
-        # 2. Prevent tool_use in responses (avoids "No tools needed for suggestion" contamination)
         logger.info("Haiku suggestion request: skipping phase prompts and tool instructions")
     else:
-        # システムプロンプト内のTask/TaskOutputの説明を補正
         system_content = _patch_task_instructions(system_content)
 
-        # フェーズ検出: 会話履歴全体から最後のフェーズ切り替えを検出
         current_phase = detect_phase_from_messages(request.messages)
         phase_prompt = get_phase_prompt(current_phase)
         logger.info(f"Phase: {get_phase_name(current_phase)}")
 
-        # プロンプト配置:
-        # 1. CRITICAL_PREFIX (最小限の警告) → 最初
-        # 2. phase_prompt (詳細ルール) → 中間（モデルの注意力が高い位置）
-        # 3. Claude Code システムプロンプト → 最後
         critical_prefix = get_critical_prefix()
         env_info = _extract_environment_info(system_content)
         slim_native = _build_slim_native_prompt(env_info)
@@ -744,11 +600,9 @@ def convert_claude_to_openai(request: ClaudeMessagesRequest) -> OpenAIChatReques
                 block_dict = block if isinstance(block, dict) else block.model_dump()
                 if block_dict.get("type") == "tool_result":
                     tool_use_id = block_dict.get("tool_use_id", "")
-                    # Skip suggestion-mode tool results (unexecuted tools)
                     if tool_use_id in suggestion_tool_ids:
                         logger.info(f"Filtered suggestion-mode tool_result (id={tool_use_id})")
                         continue
-                    # Convert to OpenAI tool message
                     tool_content = block_dict.get("content", "")
                     if isinstance(tool_content, list):
                         tool_content = " ".join(
@@ -757,17 +611,14 @@ def convert_claude_to_openai(request: ClaudeMessagesRequest) -> OpenAIChatReques
                         )
                     content_str = str(tool_content)
 
-                    # Detect error results (is_error flag or <tool_use_error> in content)
                     is_error = block_dict.get("is_error", False)
                     is_tool_error = is_error or "<tool_use_error>" in content_str
 
-                    # Find tool info and format with execution tracking tag
                     tool_info = _find_tool_info_by_id(request.messages, tool_use_id)
                     if tool_info:
                         tool_name = tool_info["name"]
                         tool_input = tool_info["input"]
                         if is_tool_error:
-                            # Tag as ERROR with specific recovery instructions
                             file_path = tool_input.get("file_path", tool_input.get("command", ""))
                             recovery = _get_error_recovery_hint(tool_name, content_str)
                             content_str = f"""[TOOL_ERROR: {tool_name}]
@@ -780,12 +631,10 @@ Error: {content_str}
                         else:
                             content_str = _format_tool_result_with_tag(tool_name, tool_input, content_str)
                             logger.info(f"tool_result tagged [{tool_name}] (tool_use_id={tool_use_id})")
-                        # Show first 300 chars of tagged content for verification
                         logger.info(f"Tagged content: {content_str[:300]}")
                     else:
                         logger.info(f"tool_result (tool_use_id={tool_use_id}): {content_str[:300]}")
 
-                    # If tool result contains errors, inject reminder to re-read files
                     content_str = _inject_error_reminder(content_str)
 
                     openai_messages.append(
@@ -797,7 +646,6 @@ Error: {content_str}
                     )
                 elif block_dict.get("type") == "text":
                     user_text = block_dict.get("text", "")
-                    user_text = sanitize_tool_call_patterns(user_text)
                     openai_messages.append(
                         OpenAIMessage(role="user", content=user_text)
                     )
@@ -808,10 +656,8 @@ Error: {content_str}
             for block in content:
                 block_dict = block if isinstance(block, dict) else block.model_dump()
                 if block_dict.get("type") == "text":
-                    # Sanitize assistant text to prevent model from learning bad tool call patterns
-                    text_parts.append(sanitize_tool_call_patterns(block_dict.get("text", "")))
+                    text_parts.append(block_dict.get("text", ""))
                 elif block_dict.get("type") == "tool_use":
-                    # Skip suggestion-mode tool_use (pairs with filtered tool_result)
                     if block_dict.get("id", "") in suggestion_tool_ids:
                         continue
                     tool_calls.append({
@@ -822,7 +668,6 @@ Error: {content_str}
                             "arguments": json.dumps(block_dict.get("input", {})),
                         },
                     })
-            # Skip empty assistant messages (e.g., thinking-only blocks)
             if text_parts or tool_calls:
                 openai_messages.append(
                     OpenAIMessage(
@@ -833,8 +678,6 @@ Error: {content_str}
                 )
         else:
             text_content = convert_content_to_text(content)
-            if role == "user":
-                text_content = sanitize_tool_call_patterns(text_content)
             openai_messages.append(
                 OpenAIMessage(role=role, content=text_content)
             )
@@ -845,25 +688,26 @@ Error: {content_str}
     max_output_tokens = request.max_tokens
     logger.info(f"max_tokens from client: {max_output_tokens}")
 
-    # Inject Japanese language reminder if the user's last message is in Japanese.
-    # Local LLMs tend to drift to English due to the large English context (system prompt,
-    # tool definitions, tool results). A short reminder right before generation is effective.
     if not is_haiku:
         _inject_language_reminder(openai_messages)
     if is_haiku:
         max_output_tokens = min(max_output_tokens, 500)
         logger.info(f"Haiku sub-task detected: max_tokens capped to {max_output_tokens}, thinking disabled")
 
-    # Determine enable_thinking: always ON except for haiku (lightweight) requests
     if is_haiku:
         enable_thinking = False
     else:
         enable_thinking = True
     logger.info(f"enable_thinking: {enable_thinking} (is_haiku: {is_haiku})")
 
-    # Native tool calling via qwen3_coder parser (matches Nemotron's XML format)
+    # Native tool calling via OpenAI format
     openai_tools = convert_claude_tools_to_openai(request.tools) if request.tools and not is_haiku else None
     openai_tool_choice = convert_claude_tool_choice_to_openai(request.tool_choice) if openai_tools else None
+
+    # Log available tools
+    if openai_tools:
+        tool_names = [t.function.name for t in openai_tools]
+        logger.info(f"Available tools ({len(tool_names)}): {tool_names}")
 
     return OpenAIChatRequest(
         model=vllm_model,
@@ -885,16 +729,22 @@ def convert_openai_to_claude(
 ) -> ClaudeMessagesResponse:
     """Convert OpenAI chat response to Claude messages response."""
     content_blocks: list[ContentBlock] = []
-    parsed_tool_calls = None
 
-    # Extract the assistant message content and tool_calls
     if openai_response.choices:
         choice = openai_response.choices[0]
         if choice.message:
             content_text = choice.message.content or ""
 
-            # Check for tool_calls from API
+            # Handle native tool_calls from API
             if choice.message.tool_calls:
+                # Add text/thinking content first
+                if content_text:
+                    thinking_text, remaining_text = parse_thinking_from_text(content_text)
+                    if thinking_text:
+                        content_blocks.append(ThinkingContent(type="thinking", thinking=thinking_text))
+                    if remaining_text:
+                        content_blocks.append(TextContent(type="text", text=remaining_text))
+
                 for tc in choice.message.tool_calls:
                     tool_id = tc.get("id", f"toolu_{uuid.uuid4().hex[:24]}")
                     function = tc.get("function", {})
@@ -912,47 +762,13 @@ def convert_openai_to_claude(
                             input=tool_input,
                         )
                     )
-            # If no tool_calls from API, try to parse from text content
+            # No tool_calls - text only response
             elif content_text:
-                # First, parse thinking from text
                 thinking_text, remaining_text = parse_thinking_from_text(content_text)
-
-                # Add thinking block if present
                 if thinking_text:
                     content_blocks.append(ThinkingContent(type="thinking", thinking=thinking_text))
-
-                # Try to parse tool calls from remaining text
-                parsed_tool_calls = parse_tool_calls_from_response(remaining_text)
-                if parsed_tool_calls:
-                    # Remove tool call markup from text for cleaner output
-                    import re
-                    clean_text = re.sub(r'<tool_call>.*?</tool_call>', '', remaining_text, flags=re.DOTALL)
-                    clean_text = clean_text.strip()
-
-                    if clean_text:
-                        content_blocks.append(TextContent(type="text", text=clean_text))
-
-                    for tc in parsed_tool_calls:
-                        content_blocks.append(
-                            ToolUseContent(
-                                type="tool_use",
-                                id=tc["id"],
-                                name=tc["name"],
-                                input=tc["input"],
-                            )
-                        )
-                elif remaining_text:
-                    # No tool calls found, just add text content
-                    content_blocks.append(TextContent(type="text", text=remaining_text))
-
-            # Add text content if we have tool_calls from API but also have text
-            if choice.message.tool_calls and content_text:
-                thinking_text, remaining_text = parse_thinking_from_text(content_text)
-                if thinking_text:
-                    content_blocks.insert(0, ThinkingContent(type="thinking", thinking=thinking_text))
                 if remaining_text:
-                    idx = 1 if thinking_text else 0
-                    content_blocks.insert(idx, TextContent(type="text", text=remaining_text))
+                    content_blocks.append(TextContent(type="text", text=remaining_text))
 
     # If no content blocks, add empty text
     if not content_blocks:
@@ -969,12 +785,10 @@ def convert_openai_to_claude(
         elif finish_reason == "tool_calls":
             stop_reason = "tool_use"
 
-    # Check if we have tool_use blocks
     has_tool_use = any(isinstance(b, ToolUseContent) or (isinstance(b, dict) and b.get("type") == "tool_use") for b in content_blocks)
     if has_tool_use:
         stop_reason = "tool_use"
 
-    # Build usage
     usage = Usage(
         input_tokens=openai_response.usage.prompt_tokens if openai_response.usage else 0,
         output_tokens=openai_response.usage.completion_tokens if openai_response.usage else 0,
@@ -1095,88 +909,3 @@ def build_tool_use_delta_event(index: int, partial_json: str) -> dict[str, Any]:
             "partial_json": partial_json,
         },
     }
-
-
-def parse_tool_calls_from_response(response_content: str) -> list[dict] | None:
-    """
-    Try to parse tool calls from model response text.
-
-    Some models output tool calls as text in various formats.
-    This function attempts to extract them.
-    """
-    import re
-
-    tool_calls = []
-
-    # Pattern 1: Nemotron format - <function=name><parameter=key>value</parameter></function>
-    nemotron_pattern = r'<function=(\w+)>(.*?)</function>'
-    nemotron_matches = re.findall(nemotron_pattern, response_content, re.DOTALL)
-
-    if nemotron_matches:
-        for match in nemotron_matches:
-            tool_name = match[0]
-            params_content = match[1]
-
-            # Parse <parameter=key>value</parameter> format
-            param_pattern = r'<parameter=(\w+)>\s*(.*?)\s*</parameter>'
-            param_matches = re.findall(param_pattern, params_content, re.DOTALL)
-
-            tool_input = {}
-            for param_name, param_value in param_matches:
-                # Try to parse as JSON, otherwise keep as string
-                param_value = param_value.strip()
-                # Keep 'content' and 'file_path' as strings (for Write tool)
-                if param_name in ("content", "file_path", "old_string", "new_string"):
-                    tool_input[param_name] = param_value
-                else:
-                    try:
-                        tool_input[param_name] = json.loads(param_value)
-                    except json.JSONDecodeError:
-                        tool_input[param_name] = param_value
-
-            tool_calls.append({
-                "id": f"toolu_{uuid.uuid4().hex[:24]}",
-                "name": tool_name,
-                "input": tool_input,
-            })
-        return tool_calls if tool_calls else None
-
-    # Pattern 2: JSON format - {"tool": "name", "input": {...}}
-    json_pattern = r'\{"tool":\s*"(\w+)".*?"input":\s*(\{[^}]+\})\}'
-    json_matches = re.findall(json_pattern, response_content, re.DOTALL)
-
-    if json_matches:
-        for match in json_matches:
-            tool_name = match[0]
-            try:
-                tool_input = json.loads(match[1])
-            except json.JSONDecodeError:
-                tool_input = {}
-
-            tool_calls.append({
-                "id": f"toolu_{uuid.uuid4().hex[:24]}",
-                "name": tool_name,
-                "input": tool_input,
-            })
-        return tool_calls if tool_calls else None
-
-    # Pattern 3: [Tool Call: name]\n{...}
-    bracket_pattern = r'\[Tool Call:\s*(\w+)\]\s*(\{[^}]+\})'
-    bracket_matches = re.findall(bracket_pattern, response_content, re.DOTALL)
-
-    if bracket_matches:
-        for match in bracket_matches:
-            tool_name = match[0]
-            try:
-                tool_input = json.loads(match[1])
-            except json.JSONDecodeError:
-                tool_input = {}
-
-            tool_calls.append({
-                "id": f"toolu_{uuid.uuid4().hex[:24]}",
-                "name": tool_name,
-                "input": tool_input,
-            })
-        return tool_calls if tool_calls else None
-
-    return None
