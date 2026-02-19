@@ -32,6 +32,12 @@ from app.services.converter import (
     generate_message_id,
     get_working_dir,
 )
+from app.models.openai import OpenAIMessage
+from app.prompts.phase_prompts import (
+    IMPLEMENTATION_COMPLETION_MARKERS,
+    IMPLEMENTATION_VERIFICATION_PROMPT,
+    detect_phase_from_messages,
+)
 from app.services.vllm_client import get_vllm_client
 
 logger = logging.getLogger(__name__)
@@ -245,6 +251,9 @@ async def stream_response(
     # Whether we've started a text content block for incremental streaming
     text_block_started = False
 
+    # Accumulate full text for completion detection
+    full_text = ""
+
     # OpenAI native tool_calls
     tool_calls: dict[int, dict[str, Any]] = {}
     finish_reason = None
@@ -336,6 +345,7 @@ async def stream_response(
 
                             # Emit any text that came after </think> in the same chunk
                             if text_part.strip():
+                                full_text += text_part
                                 if not text_block_started:
                                     event_data = build_content_block_start_event(index=current_block_index)
                                     yield {"event": "content_block_start", "data": json.dumps(event_data)}
@@ -362,6 +372,7 @@ async def stream_response(
                             repetition_detected = True
                             break
 
+                        full_text += content
                         if not text_block_started:
                             event_data = build_content_block_start_event(index=current_block_index)
                             yield {"event": "content_block_start", "data": json.dumps(event_data)}
@@ -576,6 +587,109 @@ async def stream_response(
                 event_data = build_content_block_stop_event(index=current_block_index)
                 yield {"event": "content_block_stop", "data": json.dumps(event_data)}
                 current_block_index += 1
+
+        # Implementation phase completion verification
+        # When model declares completion with text-only (no tool calls),
+        # retry with verification prompt to force actual checking
+        if not (tool_calls or streamed_tools):  # text-only response
+            current_phase = detect_phase_from_messages(claude_request.messages)
+            if current_phase == "implementation":
+                is_completion = any(
+                    marker in full_text
+                    for marker in IMPLEMENTATION_COMPLETION_MARKERS
+                )
+                if is_completion:
+                    logger.warning(
+                        "Implementation completion declared without tool calls. "
+                        "Triggering verification retry."
+                    )
+                    # Build verification request:
+                    # original messages + assistant's completion + user verification prompt
+                    verification_messages = list(openai_request.messages)
+                    verification_messages.append(
+                        OpenAIMessage(role="assistant", content=full_text)
+                    )
+                    verification_messages.append(
+                        OpenAIMessage(role="user", content=IMPLEMENTATION_VERIFICATION_PROMPT)
+                    )
+                    verification_request = openai_request.model_copy(
+                        update={"messages": verification_messages}
+                    )
+
+                    # Stream verification response (same pattern as thinking-only retry)
+                    verify_buffer = ""
+                    verify_native_tool_calls: dict[int, dict] = {}
+                    try:
+                        async for v_chunk in client.chat_completion_stream(verification_request):
+                            if "choices" in v_chunk and v_chunk["choices"]:
+                                v_delta = v_chunk["choices"][0].get("delta", {})
+                                v_content = v_delta.get("content", "")
+                                if v_content:
+                                    # Strip thinking tags from verification output
+                                    verify_buffer += v_content
+                                for tc_delta in v_delta.get("tool_calls", []):
+                                    tc_idx = tc_delta.get("index", 0)
+                                    if tc_idx not in verify_native_tool_calls:
+                                        tc_id = tc_delta.get("id", f"toolu_{uuid.uuid4().hex[:24]}")
+                                        verify_native_tool_calls[tc_idx] = {"id": tc_id, "name": "", "arguments": ""}
+                                    tc_data = verify_native_tool_calls[tc_idx]
+                                    func_delta = tc_delta.get("function", {})
+                                    if "name" in func_delta:
+                                        tc_data["name"] = func_delta["name"]
+                                    if "arguments" in func_delta:
+                                        tc_data["arguments"] += func_delta["arguments"]
+                    except Exception as e:
+                        logger.error(f"Verification retry failed: {e}")
+
+                    # Strip <think> tags from verification output
+                    verify_buffer = re.sub(r'<think>.*?</think>', '', verify_buffer, flags=re.DOTALL).strip()
+
+                    # Emit verification text content
+                    if verify_buffer:
+                        event_data = build_content_block_start_event(index=current_block_index)
+                        yield {"event": "content_block_start", "data": json.dumps(event_data)}
+                        event_data = build_content_block_delta_event(verify_buffer, index=current_block_index)
+                        yield {"event": "content_block_delta", "data": json.dumps(event_data)}
+                        event_data = build_content_block_stop_event(index=current_block_index)
+                        yield {"event": "content_block_stop", "data": json.dumps(event_data)}
+                        current_block_index += 1
+
+                    # Emit verification tool calls
+                    for tc_idx in sorted(verify_native_tool_calls):
+                        tc_data = verify_native_tool_calls[tc_idx]
+                        tool_name = tc_data["name"]
+                        tool_id = tc_data["id"]
+                        try:
+                            params = json.loads(tc_data["arguments"]) if tc_data["arguments"] else {}
+                        except json.JSONDecodeError:
+                            params = {}
+
+                        tool_name, params = _fill_missing_tool_params(tool_name, params)
+
+                        path_error = _check_file_path_guard(tool_name, params)
+                        if path_error:
+                            logger.warning(f"Path guard blocked (verification): {tool_name}")
+                            event_data = build_content_block_start_event(index=current_block_index)
+                            yield {"event": "content_block_start", "data": json.dumps(event_data)}
+                            event_data = build_content_block_delta_event(path_error, index=current_block_index)
+                            yield {"event": "content_block_delta", "data": json.dumps(event_data)}
+                            event_data = build_content_block_stop_event(index=current_block_index)
+                            yield {"event": "content_block_stop", "data": json.dumps(event_data)}
+                            current_block_index += 1
+                            continue
+
+                        logger.info(f"Verification tool call: {tool_name}({params})")
+                        for event_name, event_data in _emit_tool_call_events(tool_name, tool_id, params, current_block_index):
+                            yield {"event": event_name, "data": json.dumps(event_data)}
+                        current_block_index += 1
+                        streamed_tools.append({"name": tool_name})
+
+                    if verify_native_tool_calls:
+                        logger.info(f"Verification retry produced {len(verify_native_tool_calls)} tool call(s).")
+                    elif verify_buffer:
+                        logger.info(f"Verification retry produced {len(verify_buffer)} chars of text.")
+                    else:
+                        logger.warning("Verification retry produced no output.")
 
         # If no content was emitted at all, emit empty text block
         if current_block_index == 0:

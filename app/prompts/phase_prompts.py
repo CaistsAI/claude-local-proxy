@@ -273,36 +273,10 @@ RIGHT: Edit fails → Read file → Write entire file with changes applied
 
 **Step 4: Go back to Step 1 for the next file**
 
-### ⚠️ CRITICAL: Pre-Completion Verification (MANDATORY)
-Before writing ANY completion report, you MUST do ALL of the following:
-
-**Step A: Re-read the Development Plan**
-- Use Read tool to load the development plan again
-- Extract the COMPLETE list of files from "Project Structure" and "Implementation Steps"
-- List ALL files that should exist according to the plan
-
-**Step B: Check Actual Files**
-- Use Glob or `find` to list all source files in the project
-- Compare this output against the plan's file list
-
-**Step C: Cross-Reference**
-- For EACH file in the plan, verify it exists in the actual output
-- If ANY file is MISSING → you are NOT done. Go back and create it.
-- Do NOT skip any component (backend, frontend, tests, config)
-
-**Step D: Code Consistency Check**
-Read EACH source file and verify:
-1. Every name used (class, function, type) has a corresponding import statement
-2. Dependency files include ALL libraries imported in source code
-3. Package init files exist where required by the language
-4. Route/URL prefixes are not duplicated between router definition and app registration
-If ANY issue is found → fix it before proceeding.
-
-**Step E: Only After ALL Files Exist AND All Checks Pass**
-- Only THEN proceed to write the completion report
-
-### Phase Completion (ONLY after ALL steps above are done)
-⚠️ Do NOT reach this section until Steps 1-4 and Pre-Completion Verification (A-E) are ALL completed.
+### Phase Completion
+⚠️ You MUST call tools to verify before declaring completion.
+The proxy will automatically verify your declaration. If files are missing or imports fail,
+you will be asked to continue implementing.
 
 Output this banner:
 ===== 実装フェーズ完了 =====
@@ -505,6 +479,39 @@ Then call AskUserQuestion tool to let the user choose:
 - 通常フェーズに戻る
 - ドキュメントを修正する
 </phase-report>
+"""
+
+# =============================================================================
+# Implementation phase completion detection & verification
+# =============================================================================
+
+IMPLEMENTATION_COMPLETION_MARKERS = [
+    "実装フェーズ完了",
+    "Implementation Phase Complete",
+]
+
+IMPLEMENTATION_VERIFICATION_PROMPT = """[IMPLEMENTATION VERIFICATION - 自動検証]
+あなたは「実装フェーズ完了」と宣言しましたが、完了を確定する前に以下の検証を実行してください。
+
+Step 1: 開発計画を再読する
+- Glob で docs/*plan*.md を探し、Read で読み込む
+- 「プロジェクト構造」セクションから全ファイルのパスをリストアップする
+
+Step 2: 実際のファイルを確認する
+- Bash で find コマンドを実行し、実際に存在するソースファイルを一覧する
+- 開発計画のファイルリストと比較し、不足ファイルを特定する
+
+Step 3: 不足ファイルを作成する
+- 不足があれば Write ツールで作成する
+
+Step 4: 構文・インポート確認
+- Python: 各 .py ファイルに python3 -m py_compile を実行
+- TypeScript: npx tsc --noEmit を実行
+- エラーがあれば修正する
+
+Step 5: 判定
+- 全チェック通過 → 「実装フェーズ完了」を再宣言してよい
+- エラーあり → 修正を続行する。完了宣言してはならない
 """
 
 # =============================================================================
