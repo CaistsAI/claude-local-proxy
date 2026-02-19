@@ -32,11 +32,12 @@ from app.services.converter import (
     generate_message_id,
     get_working_dir,
 )
+from app.config import get_settings
 from app.models.openai import OpenAIMessage
 from app.prompts.phase_prompts import (
-    IMPLEMENTATION_COMPLETION_MARKERS,
-    IMPLEMENTATION_VERIFICATION_PROMPT,
     detect_phase_from_messages,
+    get_completion_markers,
+    get_verification_prompt,
 )
 from app.services.vllm_client import get_vllm_client
 
@@ -588,19 +589,19 @@ async def stream_response(
                 yield {"event": "content_block_stop", "data": json.dumps(event_data)}
                 current_block_index += 1
 
-        # Implementation phase completion verification
+        # Phase completion verification (generic)
         # When model declares completion with text-only (no tool calls),
         # retry with verification prompt to force actual checking
-        if not (tool_calls or streamed_tools):  # text-only response
+        # (only active when phase prompts are enabled, i.e. not passthrough mode)
+        if not (tool_calls or streamed_tools) and not get_settings().passthrough_system_prompt:
             current_phase = detect_phase_from_messages(claude_request.messages)
-            if current_phase == "implementation":
-                is_completion = any(
-                    marker in full_text
-                    for marker in IMPLEMENTATION_COMPLETION_MARKERS
-                )
+            markers = get_completion_markers(current_phase)
+            verification_prompt_text = get_verification_prompt(current_phase)
+            if markers and verification_prompt_text:
+                is_completion = any(marker in full_text for marker in markers)
                 if is_completion:
                     logger.warning(
-                        "Implementation completion declared without tool calls. "
+                        f"{current_phase} phase completion declared without tool calls. "
                         "Triggering verification retry."
                     )
                     # Build verification request:
@@ -610,7 +611,7 @@ async def stream_response(
                         OpenAIMessage(role="assistant", content=full_text)
                     )
                     verification_messages.append(
-                        OpenAIMessage(role="user", content=IMPLEMENTATION_VERIFICATION_PROMPT)
+                        OpenAIMessage(role="user", content=verification_prompt_text)
                     )
                     verification_request = openai_request.model_copy(
                         update={"messages": verification_messages}
