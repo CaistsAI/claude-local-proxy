@@ -397,11 +397,9 @@ def _extract_environment_info(system_content: str) -> dict:
     return info
 
 
-def _build_slim_native_prompt(env_info: dict) -> str:
-    """Build a slim replacement for the native system prompt."""
-    lines = [
-        "# Environment",
-    ]
+def _build_environment_prompt(env_info: dict) -> str:
+    """Build dynamic environment info only. Static rules are in checks.md Common section."""
+    lines = ["# Environment"]
     if env_info.get('working_dir'):
         lines.append(f"Working directory: {env_info['working_dir']}")
     if env_info.get('platform'):
@@ -410,48 +408,6 @@ def _build_slim_native_prompt(env_info: dict) -> str:
         lines.append(f"Git branch: {env_info['branch']}")
     if env_info.get('git_status'):
         lines.append(f"Git status:\n{env_info['git_status']}")
-
-    lines.append("")
-    lines.append("# Tool Usage Rules")
-    lines.append("- Use Read tool to read files (NOT cat/head/tail)")
-    lines.append("- Use Write tool to create files (NOT echo/cat heredoc)")
-    lines.append("- IMPORTANT: Before using Write on an EXISTING file, you MUST Read it first. For NEW files, Write directly.")
-    lines.append("- Use Edit tool to modify files (NOT sed/awk)")
-    lines.append("- Use Glob tool to find files by pattern (NOT find)")
-    lines.append("- Use Grep tool to search content (NOT grep/rg)")
-    lines.append("- Use Bash ONLY for system commands that require shell execution")
-    lines.append("- If a tool call is denied, do not retry the same call. Adjust your approach.")
-    lines.append("- If Read fails (file not found), use Glob to search for the file, then Read the found path.")
-    lines.append("")
-    lines.append("# Working Directory")
-    lines.append("All file_path in Read/Write/Edit/Glob/Grep use RELATIVE paths from your working directory.")
-    lines.append("Example: src/main.py, docs/plan.md (NOT absolute paths)")
-    lines.append("Bash commands also start from your working directory.")
-    lines.append("")
-    lines.append("# Bash Commands")
-    lines.append("Before running Bash commands, understand the directory structure first (use `ls` to check).")
-    lines.append("Verify paths, module names, and working directories before executing.")
-    lines.append("If a command fails, do NOT retry the same command. Check the directory structure and fix the command.")
-    lines.append("")
-    lines.append("# Thinking")
-    lines.append("Do NOT deliberate on formatting. If going in circles, STOP and act.")
-    lines.append("NEVER output tool calls inside <think> block. First close thinking with </think>, then call tools.")
-    lines.append("")
-    lines.append("# Task/TaskOutput")
-    lines.append("Task tool returns result directly. NEVER call TaskOutput after Task.")
-    lines.append("TaskOutput is ONLY for Bash(run_in_background=true).")
-    lines.append("")
-    lines.append("# Tool Rejection")
-    lines.append("If a tool call is rejected, retry with corrected parameters or ask user.")
-    lines.append("When instructed to save to a file, use Write tool. Do NOT just output the content as text.")
-    lines.append("")
-    lines.append("# Prohibited Tools")
-    lines.append("NEVER call EnterPlanMode or ExitPlanMode. Use the phase workflow instead.")
-    lines.append("")
-    lines.append("# Response Style")
-    lines.append("- Be concise and direct")
-    lines.append("- Tags like <system-reminder> contain system information, not user content")
-
     return "\n".join(lines)
 
 
@@ -565,7 +521,10 @@ def convert_claude_to_openai(request: ClaudeMessagesRequest) -> OpenAIChatReques
         logger.info(f"Filtering {len(suggestion_tool_ids)} suggestion-mode tool results from conversation")
 
 
-    if is_haiku:
+    settings = get_settings()
+    if settings.passthrough_system_prompt:
+        logger.info("Passthrough mode: using Claude Code's system prompt as-is")
+    elif is_haiku:
         logger.info("Haiku suggestion request: skipping phase prompts and tool instructions")
     else:
         system_content = _patch_task_instructions(system_content)
@@ -576,8 +535,8 @@ def convert_claude_to_openai(request: ClaudeMessagesRequest) -> OpenAIChatReques
 
         critical_prefix = get_critical_prefix()
         env_info = _extract_environment_info(system_content)
-        slim_native = _build_slim_native_prompt(env_info)
-        system_content = critical_prefix + "\n\n" + phase_prompt + "\n\n" + slim_native
+        environment_prompt = _build_environment_prompt(env_info)
+        system_content = critical_prefix + "\n\n" + phase_prompt + "\n\n" + environment_prompt
 
     if system_content:
         logger.info(f"System prompt length: {len(system_content)} chars")

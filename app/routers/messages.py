@@ -34,11 +34,12 @@ from app.services.converter import (
 )
 from app.config import get_settings
 from app.models.openai import OpenAIMessage
-from app.prompts.phase_prompts import (
+from app.prompts.phase_config import (
     detect_phase_from_messages,
-    get_completion_markers,
-    get_verification_prompt,
+    get_response_checks,
+    get_tool_checks_for,
 )
+from app.prompts.plugins import ResponseContext
 from app.services.vllm_client import get_vllm_client
 
 logger = logging.getLogger(__name__)
@@ -136,25 +137,14 @@ def _fill_missing_tool_params(tool_name: str, params: dict) -> tuple[str, dict]:
     return tool_name, params
 
 
-def _check_file_path_guard(tool_name: str, params: dict) -> str | None:
-    """Check if file_path is within working directory.
-    Relative paths are always allowed (they resolve within working_dir).
-    Only blocks absolute paths pointing outside working_dir.
-    Returns error message if blocked, None if OK."""
-    working_dir = get_working_dir()
-    if not working_dir:
-        return None
-    if tool_name not in ("Write", "Edit"):
-        return None
-    fp = params.get("file_path", "")
-    if not fp:
-        return None
-    if not fp.startswith("/"):
-        return None
-    if fp.lower().startswith(working_dir.lower()):
-        return None
-    logger.warning(f"Path guard BLOCKED: {tool_name} {fp} is outside {working_dir}")
-    return f"Error: file_path '{fp}' is outside working directory '{working_dir}'."
+def _run_tool_checks(tool_name: str, params: dict, phase: str = "normal") -> str | None:
+    """Run all tool checks. Returns error message if blocked, None if OK."""
+    for check_def, plugin in get_tool_checks_for(tool_name, phase):
+        result = plugin.check(tool_name, params, get_working_dir())
+        if not result.allowed:
+            logger.warning(f"ToolCheck '{check_def.id}' blocked: {tool_name}")
+            return result.error_message
+    return None
 
 
 def _emit_tool_call_events(tool_name, tool_id, params, current_block_index):
@@ -168,6 +158,111 @@ def _emit_tool_call_events(tool_name, tool_id, params, current_block_index):
     )))
     events.append(("content_block_stop", build_content_block_stop_event(index=current_block_index)))
     return events
+
+
+async def _stream_retry(client, request, start_block_index, label, plugin=None, phase: str = "normal"):
+    """Common retry streaming helper.
+
+    Streams from vLLM, buffers text + tool calls, strips <think> tags,
+    applies plugin.post_process_text(), then yields SSE events.
+    Final sentinel: ("__meta__", {"block_index": ..., "tool_names": [...]})
+    """
+    import uuid
+
+    retry_buffer = ""
+    retry_tool_calls: dict[int, dict] = {}
+    try:
+        async for chunk in client.chat_completion_stream(request):
+            if "choices" in chunk and chunk["choices"]:
+                delta = chunk["choices"][0].get("delta", {})
+                content = delta.get("content", "")
+                if content:
+                    retry_buffer += content
+                for tc_delta in delta.get("tool_calls", []):
+                    tc_idx = tc_delta.get("index", 0)
+                    if tc_idx not in retry_tool_calls:
+                        tc_id = tc_delta.get("id", f"toolu_{uuid.uuid4().hex[:24]}")
+                        retry_tool_calls[tc_idx] = {"id": tc_id, "name": "", "arguments": ""}
+                    tc_data = retry_tool_calls[tc_idx]
+                    func_delta = tc_delta.get("function", {})
+                    if "name" in func_delta:
+                        tc_data["name"] = func_delta["name"]
+                    if "arguments" in func_delta:
+                        tc_data["arguments"] += func_delta["arguments"]
+    except Exception as e:
+        logger.error(f"Retry '{label}' failed: {e}")
+
+    # Strip <think> tags
+    retry_buffer = re.sub(r'<think>.*?</think>', '', retry_buffer, flags=re.DOTALL).strip()
+
+    # Apply plugin post-processing
+    if plugin is not None:
+        retry_buffer = plugin.post_process_text(retry_buffer, bool(retry_tool_calls))
+
+    block_index = start_block_index
+    tool_names = []
+
+    # Emit text content
+    if retry_buffer:
+        event_data = build_content_block_start_event(index=block_index)
+        yield ("content_block_start", event_data)
+        event_data = build_content_block_delta_event(retry_buffer, index=block_index)
+        yield ("content_block_delta", event_data)
+        event_data = build_content_block_stop_event(index=block_index)
+        yield ("content_block_stop", event_data)
+        block_index += 1
+
+    # Emit tool calls
+    for tc_idx in sorted(retry_tool_calls):
+        tc_data = retry_tool_calls[tc_idx]
+        tool_name = tc_data["name"]
+        tool_id = tc_data["id"]
+        try:
+            params = json.loads(tc_data["arguments"]) if tc_data["arguments"] else {}
+        except json.JSONDecodeError:
+            params = {}
+
+        tool_name, params = _fill_missing_tool_params(tool_name, params)
+
+        check_error = _run_tool_checks(tool_name, params, phase)
+        if check_error:
+            logger.warning(f"ToolCheck blocked ({label}): {tool_name}")
+            event_data = build_content_block_start_event(index=block_index)
+            yield ("content_block_start", event_data)
+            event_data = build_content_block_delta_event(check_error, index=block_index)
+            yield ("content_block_delta", event_data)
+            event_data = build_content_block_stop_event(index=block_index)
+            yield ("content_block_stop", event_data)
+            block_index += 1
+            continue
+
+        logger.info(f"Retry '{label}' tool call: {tool_name}({params})")
+        for ev_name, ev_data in _emit_tool_call_events(tool_name, tool_id, params, block_index):
+            yield (ev_name, ev_data)
+        block_index += 1
+        tool_names.append(tool_name)
+
+    # If nothing was produced, emit empty text block
+    if block_index == start_block_index:
+        if retry_tool_calls:
+            logger.info(f"Retry '{label}' produced {len(retry_tool_calls)} tool call(s).")
+        else:
+            logger.warning(f"Retry '{label}' produced no output. Emitting empty text block.")
+        event_data = build_content_block_start_event(index=block_index)
+        yield ("content_block_start", event_data)
+        event_data = build_content_block_delta_event("", index=block_index)
+        yield ("content_block_delta", event_data)
+        event_data = build_content_block_stop_event(index=block_index)
+        yield ("content_block_stop", event_data)
+        block_index += 1
+
+    if retry_tool_calls:
+        logger.info(f"Retry '{label}' produced {len(retry_tool_calls)} tool call(s).")
+    elif retry_buffer:
+        logger.info(f"Retry '{label}' produced {len(retry_buffer)} chars of text.")
+
+    # Sentinel with metadata
+    yield ("__meta__", {"block_index": block_index, "tool_names": tool_names})
 
 
 router = APIRouter()
@@ -260,6 +355,11 @@ async def stream_response(
     finish_reason = None
 
     is_haiku = "haiku" in claude_request.model.lower()
+
+    # Early phase detection for tool checks
+    current_phase = "normal"
+    if not get_settings().passthrough_system_prompt:
+        current_phase = detect_phase_from_messages(claude_request.messages)
 
     # Repetition detection
     repetition_detector = RepetitionDetector()
@@ -466,12 +566,11 @@ async def stream_response(
 
             tool_name, params = _fill_missing_tool_params(tool_name, params)
 
-            path_error = _check_file_path_guard(tool_name, params)
-            if path_error:
-                logger.warning(f"Path guard blocked: {tool_name}")
+            check_error = _run_tool_checks(tool_name, params, current_phase)
+            if check_error:
                 event_data = build_content_block_start_event(index=current_block_index)
                 yield {"event": "content_block_start", "data": json.dumps(event_data)}
-                event_data = build_content_block_delta_event(path_error, index=current_block_index)
+                event_data = build_content_block_delta_event(check_error, index=current_block_index)
                 yield {"event": "content_block_delta", "data": json.dumps(event_data)}
                 event_data = build_content_block_stop_event(index=current_block_index)
                 yield {"event": "content_block_stop", "data": json.dumps(event_data)}
@@ -485,212 +584,52 @@ async def stream_response(
                 yield {"event": event_name, "data": json.dumps(event_data)}
             current_block_index += 1
 
-        # If only thinking was emitted (no text or tool_use), retry with thinking disabled
-        has_text_or_tool = text_block_started or streamed_tools or tool_calls
-        if not has_text_or_tool and thinking_block_started:
-            logger.warning(
-                f"Response had only thinking ({thinking_token_count} tokens), no text/tool output. "
-                f"Retrying with enable_thinking=False."
+        # Unified ResponseCheck loop (replaces thinking-only retry + completion verification)
+        if not get_settings().passthrough_system_prompt:
+            ctx = ResponseContext(
+                full_text=full_text,
+                has_tool_calls=bool(tool_calls or streamed_tools),
+                thinking_only=bool(
+                    thinking_block_started
+                    and not (text_block_started or streamed_tools or tool_calls)
+                ),
+                phase=current_phase,
             )
-
-            retry_request = openai_request.model_copy(
-                update={"chat_template_kwargs": {"enable_thinking": False}}
-            )
-            retry_buffer = ""
-            retry_native_tool_calls: dict[int, dict] = {}
-            try:
-                async for retry_chunk in client.chat_completion_stream(retry_request):
-                    if "choices" in retry_chunk and retry_chunk["choices"]:
-                        retry_delta = retry_chunk["choices"][0].get("delta", {})
-                        retry_content = retry_delta.get("content", "")
-                        if retry_content:
-                            retry_buffer += retry_content
-                        for tc_delta in retry_delta.get("tool_calls", []):
-                            tc_idx = tc_delta.get("index", 0)
-                            if tc_idx not in retry_native_tool_calls:
-                                tc_id = tc_delta.get("id", f"toolu_{uuid.uuid4().hex[:24]}")
-                                retry_native_tool_calls[tc_idx] = {"id": tc_id, "name": "", "arguments": ""}
-                            tc_data = retry_native_tool_calls[tc_idx]
-                            func_delta = tc_delta.get("function", {})
-                            if "name" in func_delta:
-                                tc_data["name"] = func_delta["name"]
-                            if "arguments" in func_delta:
-                                tc_data["arguments"] += func_delta["arguments"]
-            except Exception as e:
-                logger.error(f"Retry failed: {e}")
-
-            # Strip any <think> tags from retry output
-            retry_buffer = re.sub(r'<think>.*?</think>', '', retry_buffer, flags=re.DOTALL).strip()
-
-            if retry_native_tool_calls:
-                logger.info(f"Retry produced {len(retry_native_tool_calls)} native tool call(s).")
-                # Emit text content first, stripping JSON noise that duplicates tool call params
-                if retry_buffer:
-                    brace_idx = retry_buffer.find('{')
-                    if brace_idx >= 0:
-                        cleaned = retry_buffer[:brace_idx]
-                        cleaned = re.sub(r'```(?:json)?\s*$', '', cleaned)
-                        retry_buffer = cleaned.strip()
-                if retry_buffer:
-                    event_data = build_content_block_start_event(index=current_block_index)
-                    yield {"event": "content_block_start", "data": json.dumps(event_data)}
-                    event_data = build_content_block_delta_event(retry_buffer, index=current_block_index)
-                    yield {"event": "content_block_delta", "data": json.dumps(event_data)}
-                    event_data = build_content_block_stop_event(index=current_block_index)
-                    yield {"event": "content_block_stop", "data": json.dumps(event_data)}
-                    current_block_index += 1
-                # Emit each tool call
-                for tc_idx in sorted(retry_native_tool_calls):
-                    tc_data = retry_native_tool_calls[tc_idx]
-                    tool_name = tc_data["name"]
-                    tool_id = tc_data["id"]
-                    try:
-                        params = json.loads(tc_data["arguments"]) if tc_data["arguments"] else {}
-                    except json.JSONDecodeError:
-                        params = {}
-
-                    tool_name, params = _fill_missing_tool_params(tool_name, params)
-
-                    path_error = _check_file_path_guard(tool_name, params)
-                    if path_error:
-                        logger.warning(f"Path guard blocked (retry): {tool_name}")
-                        event_data = build_content_block_start_event(index=current_block_index)
-                        yield {"event": "content_block_start", "data": json.dumps(event_data)}
-                        event_data = build_content_block_delta_event(path_error, index=current_block_index)
-                        yield {"event": "content_block_delta", "data": json.dumps(event_data)}
-                        event_data = build_content_block_stop_event(index=current_block_index)
-                        yield {"event": "content_block_stop", "data": json.dumps(event_data)}
-                        current_block_index += 1
-                        continue
-
-                    logger.info(f"Retry tool call: {tool_name}({params})")
-                    for event_name, event_data in _emit_tool_call_events(tool_name, tool_id, params, current_block_index):
-                        yield {"event": event_name, "data": json.dumps(event_data)}
-                    current_block_index += 1
-                    streamed_tools.append({"name": tool_name})
-                logger.info("Retry with thinking disabled succeeded (native tool_calls).")
-            elif retry_buffer:
-                logger.info(f"Retry produced {len(retry_buffer)} chars of text.")
-                event_data = build_content_block_start_event(index=current_block_index)
-                yield {"event": "content_block_start", "data": json.dumps(event_data)}
-                event_data = build_content_block_delta_event(retry_buffer, index=current_block_index)
-                yield {"event": "content_block_delta", "data": json.dumps(event_data)}
-                event_data = build_content_block_stop_event(index=current_block_index)
-                yield {"event": "content_block_stop", "data": json.dumps(event_data)}
-                current_block_index += 1
-                logger.info("Retry with thinking disabled succeeded.")
-            else:
-                logger.warning("Retry with thinking disabled also produced no content. Emitting empty text block.")
-                event_data = build_content_block_start_event(index=current_block_index)
-                yield {"event": "content_block_start", "data": json.dumps(event_data)}
-                event_data = build_content_block_delta_event("", index=current_block_index)
-                yield {"event": "content_block_delta", "data": json.dumps(event_data)}
-                event_data = build_content_block_stop_event(index=current_block_index)
-                yield {"event": "content_block_stop", "data": json.dumps(event_data)}
-                current_block_index += 1
-
-        # Phase completion verification (generic)
-        # When model declares completion with text-only (no tool calls),
-        # retry with verification prompt to force actual checking
-        # (only active when phase prompts are enabled, i.e. not passthrough mode)
-        if not (tool_calls or streamed_tools) and not get_settings().passthrough_system_prompt:
-            current_phase = detect_phase_from_messages(claude_request.messages)
-            markers = get_completion_markers(current_phase)
-            verification_prompt_text = get_verification_prompt(current_phase)
-            if markers and verification_prompt_text:
-                is_completion = any(marker in full_text for marker in markers)
-                if is_completion:
-                    logger.warning(
-                        f"{current_phase} phase completion declared without tool calls. "
-                        "Triggering verification retry."
-                    )
-                    # Build verification request:
-                    # original messages + assistant's completion + user verification prompt
-                    verification_messages = list(openai_request.messages)
-                    verification_messages.append(
+            for check_def, plugin in get_response_checks(current_phase):
+                result = plugin.check(ctx)
+                if not result.triggered:
+                    continue
+                logger.warning(
+                    f"ResponseCheck '{check_def.id}' triggered (phase={current_phase})"
+                )
+                # Build retry request
+                prompt = result.retry_prompt or check_def.prompt
+                retry_messages = list(openai_request.messages)
+                if result.include_assistant_response and full_text:
+                    retry_messages.append(
                         OpenAIMessage(role="assistant", content=full_text)
                     )
-                    verification_messages.append(
-                        OpenAIMessage(role="user", content=verification_prompt_text)
+                if prompt and prompt.strip():
+                    retry_messages.append(
+                        OpenAIMessage(role="user", content=prompt)
                     )
-                    verification_request = openai_request.model_copy(
-                        update={"messages": verification_messages}
-                    )
+                updates: dict = {"messages": retry_messages}
+                if result.retry_config:
+                    updates.update(result.retry_config)
+                retry_request = openai_request.model_copy(update=updates)
 
-                    # Stream verification response (same pattern as thinking-only retry)
-                    verify_buffer = ""
-                    verify_native_tool_calls: dict[int, dict] = {}
-                    try:
-                        async for v_chunk in client.chat_completion_stream(verification_request):
-                            if "choices" in v_chunk and v_chunk["choices"]:
-                                v_delta = v_chunk["choices"][0].get("delta", {})
-                                v_content = v_delta.get("content", "")
-                                if v_content:
-                                    # Strip thinking tags from verification output
-                                    verify_buffer += v_content
-                                for tc_delta in v_delta.get("tool_calls", []):
-                                    tc_idx = tc_delta.get("index", 0)
-                                    if tc_idx not in verify_native_tool_calls:
-                                        tc_id = tc_delta.get("id", f"toolu_{uuid.uuid4().hex[:24]}")
-                                        verify_native_tool_calls[tc_idx] = {"id": tc_id, "name": "", "arguments": ""}
-                                    tc_data = verify_native_tool_calls[tc_idx]
-                                    func_delta = tc_delta.get("function", {})
-                                    if "name" in func_delta:
-                                        tc_data["name"] = func_delta["name"]
-                                    if "arguments" in func_delta:
-                                        tc_data["arguments"] += func_delta["arguments"]
-                    except Exception as e:
-                        logger.error(f"Verification retry failed: {e}")
-
-                    # Strip <think> tags from verification output
-                    verify_buffer = re.sub(r'<think>.*?</think>', '', verify_buffer, flags=re.DOTALL).strip()
-
-                    # Emit verification text content
-                    if verify_buffer:
-                        event_data = build_content_block_start_event(index=current_block_index)
-                        yield {"event": "content_block_start", "data": json.dumps(event_data)}
-                        event_data = build_content_block_delta_event(verify_buffer, index=current_block_index)
-                        yield {"event": "content_block_delta", "data": json.dumps(event_data)}
-                        event_data = build_content_block_stop_event(index=current_block_index)
-                        yield {"event": "content_block_stop", "data": json.dumps(event_data)}
-                        current_block_index += 1
-
-                    # Emit verification tool calls
-                    for tc_idx in sorted(verify_native_tool_calls):
-                        tc_data = verify_native_tool_calls[tc_idx]
-                        tool_name = tc_data["name"]
-                        tool_id = tc_data["id"]
-                        try:
-                            params = json.loads(tc_data["arguments"]) if tc_data["arguments"] else {}
-                        except json.JSONDecodeError:
-                            params = {}
-
-                        tool_name, params = _fill_missing_tool_params(tool_name, params)
-
-                        path_error = _check_file_path_guard(tool_name, params)
-                        if path_error:
-                            logger.warning(f"Path guard blocked (verification): {tool_name}")
-                            event_data = build_content_block_start_event(index=current_block_index)
-                            yield {"event": "content_block_start", "data": json.dumps(event_data)}
-                            event_data = build_content_block_delta_event(path_error, index=current_block_index)
-                            yield {"event": "content_block_delta", "data": json.dumps(event_data)}
-                            event_data = build_content_block_stop_event(index=current_block_index)
-                            yield {"event": "content_block_stop", "data": json.dumps(event_data)}
-                            current_block_index += 1
-                            continue
-
-                        logger.info(f"Verification tool call: {tool_name}({params})")
-                        for event_name, event_data in _emit_tool_call_events(tool_name, tool_id, params, current_block_index):
-                            yield {"event": event_name, "data": json.dumps(event_data)}
-                        current_block_index += 1
-                        streamed_tools.append({"name": tool_name})
-
-                    if verify_native_tool_calls:
-                        logger.info(f"Verification retry produced {len(verify_native_tool_calls)} tool call(s).")
-                    elif verify_buffer:
-                        logger.info(f"Verification retry produced {len(verify_buffer)} chars of text.")
+                # Execute retry with shared helper
+                async for ev_name, ev_data in _stream_retry(
+                    client, retry_request, current_block_index,
+                    check_def.id, plugin, phase=current_phase,
+                ):
+                    if ev_name == "__meta__":
+                        current_block_index = ev_data["block_index"]
+                        for tn in ev_data["tool_names"]:
+                            streamed_tools.append({"name": tn})
                     else:
-                        logger.warning("Verification retry produced no output.")
+                        yield {"event": ev_name, "data": json.dumps(ev_data)}
+                break  # Only one retry per response
 
         # If no content was emitted at all, emit empty text block
         if current_block_index == 0:
