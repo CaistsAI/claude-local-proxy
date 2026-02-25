@@ -25,6 +25,16 @@ class Settings(BaseSettings):
 
     # thinking_threshold_chars: removed - thinking is now always enabled except for haiku requests
 
+    # System prompt mode
+    # true: pass through Claude Code's system prompt as-is (no phase prompts)
+    # false: replace with phase-specific prompts (legacy behavior)
+    passthrough_system_prompt: bool = False
+
+    # Enable thinking mode for the backend model
+    # Qwen3-Coder-Next does NOT support thinking — set to false
+    # Models that support thinking (e.g. Qwen3-Coder) can set to true
+    enable_thinking: bool = False
+
     # Model mapping: Claude model name -> Backend model name
     # Default uses environment variable DEFAULT_VLLM_MODEL
     # This mapping is checked first, then falls back to default_vllm_model

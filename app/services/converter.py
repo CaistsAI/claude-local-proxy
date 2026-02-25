@@ -523,7 +523,19 @@ def convert_claude_to_openai(request: ClaudeMessagesRequest) -> OpenAIChatReques
 
     settings = get_settings()
     if settings.passthrough_system_prompt:
-        logger.info("Passthrough mode: using Claude Code's system prompt as-is")
+        # Inject working directory reminder at the top of system prompt
+        # so the model doesn't confuse the project root with the proxy root
+        env_info = _extract_environment_info(system_content)
+        if env_info.get('working_dir'):
+            wd = env_info['working_dir']
+            wd_reminder = (
+                f"[IMPORTANT: Your working directory is {wd}. "
+                f"All file operations must use paths within this directory.]\n\n"
+            )
+            system_content = wd_reminder + system_content
+            logger.info(f"Passthrough mode: injected working dir reminder ({wd})")
+        else:
+            logger.info("Passthrough mode: using Claude Code's system prompt as-is")
     elif is_haiku:
         logger.info("Haiku suggestion request: skipping phase prompts and tool instructions")
     else:
@@ -653,14 +665,26 @@ Error: {content_str}
         max_output_tokens = min(max_output_tokens, 500)
         logger.info(f"Haiku sub-task detected: max_tokens capped to {max_output_tokens}, thinking disabled")
 
-    if is_haiku:
+    # Detect compaction (conversation summary) requests
+    is_compaction = False
+    if openai_messages:
+        last_msg = openai_messages[-1]
+        last_content = last_msg.content if hasattr(last_msg, 'content') else ""
+        if isinstance(last_content, str) and "Your task is to create a detailed summary" in last_content:
+            is_compaction = True
+            logger.info("Compaction request detected: disabling thinking and tools")
+
+    # Use config setting for thinking mode (Qwen3-Coder-Next: False, Qwen3-Coder: True)
+    # Haiku and compaction always disable thinking regardless of config
+    if is_haiku or is_compaction:
         enable_thinking = False
     else:
-        enable_thinking = True
-    logger.info(f"enable_thinking: {enable_thinking} (is_haiku: {is_haiku})")
+        enable_thinking = settings.enable_thinking
+    logger.info(f"enable_thinking: {enable_thinking} (is_haiku: {is_haiku}, is_compaction: {is_compaction})")
 
     # Native tool calling via OpenAI format
-    openai_tools = convert_claude_tools_to_openai(request.tools) if request.tools and not is_haiku else None
+    # Compaction requests don't need tools — just text summary output
+    openai_tools = convert_claude_tools_to_openai(request.tools) if request.tools and not is_haiku and not is_compaction else None
     openai_tool_choice = convert_claude_tool_choice_to_openai(request.tool_choice) if openai_tools else None
 
     # Log available tools
@@ -674,8 +698,9 @@ Error: {content_str}
         tools=openai_tools,
         tool_choice=openai_tool_choice,
         max_tokens=max_output_tokens,
-        temperature=request.temperature,
-        top_p=request.top_p,
+        # Qwen3-Coder-Next recommended: temperature=1.0, top_p=0.95
+        temperature=request.temperature if request.temperature is not None else 1.0,
+        top_p=request.top_p if request.top_p is not None else 0.95,
         stop=request.stop_sequences,
         stream=request.stream,
         chat_template_kwargs={"enable_thinking": enable_thinking},
