@@ -43,70 +43,6 @@ def get_working_dir() -> str | None:
     return _cached_working_dir
 
 
-def _get_error_recovery_hint(tool_name: str, error_text: str) -> str:
-    """Return specific recovery instructions based on tool name and error content."""
-    error_lower = error_text.lower()
-
-    if tool_name == "Edit":
-        if "not found in file" in error_lower or "string to replace" in error_lower:
-            return (
-                "RECOVERY: Your old_string did not match the file content. "
-                "Do NOT guess the content. Instead:\n"
-                "1. Use Read tool to see the actual file content\n"
-                "2. Use Write tool to overwrite the entire file with corrected content"
-            )
-        if "old_string and new_string are" in error_lower and "same" in error_lower:
-            return (
-                "RECOVERY: old_string and new_string were identical — no change was made. "
-                "Read the file again and provide a different new_string."
-            )
-        return (
-            "RECOVERY: Edit failed. Use Read to check the file, then use Write to overwrite it."
-        )
-
-    if tool_name == "Read":
-        if "eisdir" in error_lower or "directory" in error_lower:
-            return (
-                "RECOVERY: You tried to Read a directory, not a file. "
-                "Use Glob to find the specific file, then Read that file path."
-            )
-        if "enoent" in error_lower or "no such file" in error_lower:
-            return (
-                "RECOVERY: File does not exist. Use Glob(**/<filename>) to search for it."
-            )
-        return "RECOVERY: Read failed. Check the file path and try again."
-
-    if tool_name == "Bash":
-        if "command not found" in error_lower or "exit code 127" in error_lower or "no such file or directory" in error_lower:
-            return (
-                "RECOVERY: Path or command not found. The directory/file name may be wrong "
-                "(e.g., '.venv' vs 'venv', 'src' vs 'app').\n"
-                "1. Use `ls -la <parent_dir>/` to see what actually exists\n"
-                "2. Use `find <project_dir> -type f -name '<filename>' | head -5` to search\n"
-                "3. Use the FOUND path in your next command\n"
-                "Do NOT repeat the same path that failed."
-            )
-        if "permission denied" in error_lower:
-            return (
-                "RECOVERY: Permission denied.\n"
-                "1. Check permissions: `ls -la <path>`\n"
-                "2. Make executable if needed: `chmod +x <path>`"
-            )
-        return "RECOVERY: Command failed. Read the error output and fix the issue."
-
-    if tool_name == "Write":
-        if "eisdir" in error_lower or "directory" in error_lower:
-            return "RECOVERY: You specified a directory, not a file path. Add a filename."
-        return "RECOVERY: Write failed. Check the file path and content."
-
-    if tool_name == "AskUserQuestion":
-        return (
-            "RECOVERY: AskUserQuestion failed. Do NOT retry AskUserQuestion. "
-            "Skip the question and continue with your current task."
-        )
-
-    return "RECOVERY: Tool call failed. Read the error and retry with a corrected approach."
-
 
 def parse_thinking_from_text(text: str) -> tuple[str | None, str]:
     """
@@ -143,148 +79,8 @@ def map_model_name(claude_model: str) -> str:
     return settings.model_mapping.get(claude_model, settings.default_vllm_model)
 
 
-def _inject_error_reminder(content: str) -> str:
-    """
-    If a tool result contains error indicators (build errors, runtime errors),
-    append a reminder telling the LLM to re-read the actual file before fixing.
-    """
-    import re
-
-    content_lower = content.lower()
-
-    has_error = any(keyword in content_lower for keyword in [
-        "error:", "error during build", "build failed",
-        "failed to compile", "syntaxerror", "typeerror",
-        "cannot find module", "unexpected token",
-        "expected", "unterminated",
-    ])
-
-    has_file_ref = bool(re.search(r'\.\w{2,4}:\d+', content))
-
-    if has_error and has_file_ref:
-        reminder = (
-            "\n\n[IMPORTANT: This result contains build/syntax errors with file references. "
-            "You MUST use Read tool with offset/limit around the error line to see the ACTUAL file content. "
-            "Do NOT rely on your memory of the file. The file may differ from what you remember. "
-            "After reading, use Edit tool to fix the specific line, then re-run the build.]"
-        )
-        content += reminder
-        logger.info("Injected error reminder into tool result")
-
-    return content
 
 
-def _contains_japanese(text: str) -> bool:
-    """Check if text contains Japanese characters (hiragana, katakana, or kanji)."""
-    import re
-    return bool(re.search(r'[\u3040-\u309F\u30A0-\u30FF\u4E00-\u9FFF]', text))
-
-
-def _inject_language_reminder(openai_messages: list) -> None:
-    """
-    If the last user message contains Japanese, append a short system reminder
-    to respond in Japanese.
-    """
-    last_user_text = ""
-    for msg in reversed(openai_messages):
-        role = msg.role if hasattr(msg, 'role') else msg.get('role', '')
-        content = msg.content if hasattr(msg, 'content') else msg.get('content', '')
-        if role == "user" and isinstance(content, str):
-            last_user_text = content
-            break
-
-    if last_user_text and _contains_japanese(last_user_text):
-        openai_messages.append(
-            OpenAIMessage(role="system", content="[REMINDER: ユーザーは日本語で質問しています。必ず日本語で回答してください。]")
-        )
-        logger.info("Injected Japanese language reminder")
-
-
-
-def _find_tool_info_by_id(messages: list, tool_use_id: str) -> dict | None:
-    """
-    Find tool_use information (name, input) from message history by tool_use_id.
-    """
-    for msg in messages:
-        if isinstance(msg, dict):
-            role = msg.get("role", "")
-            content = msg.get("content", [])
-        else:
-            role = msg.role
-            content = msg.content
-
-        if role == "assistant" and isinstance(content, list):
-            for block in content:
-                block_dict = block if isinstance(block, dict) else (
-                    block.model_dump() if hasattr(block, "model_dump") else {}
-                )
-                if block_dict.get("type") == "tool_use" and block_dict.get("id") == tool_use_id:
-                    return {
-                        "name": block_dict.get("name", "unknown"),
-                        "input": block_dict.get("input", {}),
-                    }
-    return None
-
-
-def _format_tool_result_with_tag(tool_name: str, tool_input: dict, result: str) -> str:
-    """
-    Format tool result with execution tracking tags.
-    """
-    if tool_name == "Bash":
-        command = tool_input.get("command", "")
-        return f"""[BASH_EXECUTED]
-Command: {command}
-Result:
-{result}
-[/BASH_EXECUTED]"""
-
-    elif tool_name == "Write":
-        file_path = tool_input.get("file_path", "")
-        content = tool_input.get("content", "")
-        if not isinstance(content, str):
-            content = str(content)
-        content_preview = content[:500] + ("..." if len(content) > 500 else "")
-        return f"""[FILE_WRITTEN]
-Path: {file_path}
-Content written:
-{content_preview}
-Result: {result}
-[/FILE_WRITTEN]"""
-
-    elif tool_name == "Edit":
-        file_path = tool_input.get("file_path", "")
-        old_string = tool_input.get("old_string", "")
-        new_string = tool_input.get("new_string", "")
-        return f"""[FILE_EDITED]
-Path: {file_path}
-Removed: {repr(old_string[:200])}{"..." if len(old_string) > 200 else ""}
-Added: {repr(new_string[:200])}{"..." if len(new_string) > 200 else ""}
-Result: {result}
-[/FILE_EDITED]"""
-
-    elif tool_name == "Read":
-        file_path = tool_input.get("file_path", "")
-        return f"""[FILE_READ]
-Path: {file_path}
-Content:
-{result}
-[/FILE_READ]"""
-
-    elif tool_name in ("Glob", "Grep"):
-        pattern = tool_input.get("pattern", "")
-        return f"""[SEARCH_EXECUTED]
-Tool: {tool_name}
-Pattern: {pattern}
-Result:
-{result}
-[/SEARCH_EXECUTED]"""
-
-    else:
-        return f"""[TOOL_EXECUTED: {tool_name}]
-Input: {json.dumps(tool_input, ensure_ascii=False)[:300]}
-Result:
-{result}
-[/TOOL_EXECUTED]"""
 
 
 def convert_content_to_text(content: str | list[ContentBlock]) -> str:
@@ -523,19 +319,7 @@ def convert_claude_to_openai(request: ClaudeMessagesRequest) -> OpenAIChatReques
 
     settings = get_settings()
     if settings.passthrough_system_prompt:
-        # Inject working directory reminder at the top of system prompt
-        # so the model doesn't confuse the project root with the proxy root
-        env_info = _extract_environment_info(system_content)
-        if env_info.get('working_dir'):
-            wd = env_info['working_dir']
-            wd_reminder = (
-                f"[IMPORTANT: Your working directory is {wd}. "
-                f"All file operations must use paths within this directory.]\n\n"
-            )
-            system_content = wd_reminder + system_content
-            logger.info(f"Passthrough mode: injected working dir reminder ({wd})")
-        else:
-            logger.info("Passthrough mode: using Claude Code's system prompt as-is")
+        logger.info("Passthrough mode: using Claude Code's system prompt as-is")
     elif is_haiku:
         logger.info("Haiku suggestion request: skipping phase prompts and tool instructions")
     else:
@@ -581,32 +365,6 @@ def convert_claude_to_openai(request: ClaudeMessagesRequest) -> OpenAIChatReques
                             if isinstance(item, dict) and item.get("type") == "text"
                         )
                     content_str = str(tool_content)
-
-                    is_error = block_dict.get("is_error", False)
-                    is_tool_error = is_error or "<tool_use_error>" in content_str
-
-                    tool_info = _find_tool_info_by_id(request.messages, tool_use_id)
-                    if tool_info:
-                        tool_name = tool_info["name"]
-                        tool_input = tool_info["input"]
-                        if is_tool_error:
-                            file_path = tool_input.get("file_path", tool_input.get("command", ""))
-                            recovery = _get_error_recovery_hint(tool_name, content_str)
-                            content_str = f"""[TOOL_ERROR: {tool_name}]
-Target: {file_path}
-Error: {content_str}
-[/TOOL_ERROR]
-
-{recovery}"""
-                            logger.info(f"tool_result tagged [TOOL_ERROR: {tool_name}] (tool_use_id={tool_use_id})")
-                        else:
-                            content_str = _format_tool_result_with_tag(tool_name, tool_input, content_str)
-                            logger.info(f"tool_result tagged [{tool_name}] (tool_use_id={tool_use_id})")
-                        logger.info(f"Tagged content: {content_str[:300]}")
-                    else:
-                        logger.info(f"tool_result (tool_use_id={tool_use_id}): {content_str[:300]}")
-
-                    content_str = _inject_error_reminder(content_str)
 
                     openai_messages.append(
                         OpenAIMessage(
@@ -659,8 +417,6 @@ Error: {content_str}
     max_output_tokens = request.max_tokens
     logger.info(f"max_tokens from client: {max_output_tokens}")
 
-    if not is_haiku:
-        _inject_language_reminder(openai_messages)
     if is_haiku:
         max_output_tokens = min(max_output_tokens, 500)
         logger.info(f"Haiku sub-task detected: max_tokens capped to {max_output_tokens}, thinking disabled")
