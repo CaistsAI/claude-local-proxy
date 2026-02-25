@@ -290,35 +290,36 @@ def convert_claude_to_openai(request: ClaudeMessagesRequest) -> OpenAIChatReques
             _preview = str(_content)[:150]
         logger.info(f"MSG[{idx}] role={_role} {_preview}")
 
-    # Pre-scan: find tool_use_ids from suggestion mode (unexecuted tool calls).
-    suggestion_tool_ids = set()
-    for msg in request.messages:
-        if isinstance(msg, dict):
-            msg_role = msg.get("role", "user")
-            msg_content = msg.get("content", "")
-        else:
-            msg_role = msg.role
-            msg_content = msg.content
-        if msg_role == "user" and isinstance(msg_content, list):
-            for block in msg_content:
-                block_dict = block if isinstance(block, dict) else (
-                    block.model_dump() if hasattr(block, "model_dump") else {}
-                )
-                if block_dict.get("type") == "tool_result":
-                    tc = block_dict.get("content", "")
-                    if isinstance(tc, list):
-                        tc = " ".join(
-                            item.get("text", "") for item in tc
-                            if isinstance(item, dict) and item.get("type") == "text"
-                        )
-                    if "No tools needed for suggestion" in str(tc):
-                        suggestion_tool_ids.add(block_dict.get("tool_use_id", ""))
-    if suggestion_tool_ids:
-        logger.info(f"Filtering {len(suggestion_tool_ids)} suggestion-mode tool results from conversation")
-
-
     settings = get_settings()
-    if settings.passthrough_system_prompt:
+    is_passthrough = settings.passthrough_system_prompt
+
+    # Pre-scan: find tool_use_ids from suggestion mode (rewrite mode only)
+    suggestion_tool_ids = set()
+    if not is_passthrough:
+        for msg in request.messages:
+            if isinstance(msg, dict):
+                msg_role = msg.get("role", "user")
+                msg_content = msg.get("content", "")
+            else:
+                msg_role = msg.role
+                msg_content = msg.content
+            if msg_role == "user" and isinstance(msg_content, list):
+                for block in msg_content:
+                    block_dict = block if isinstance(block, dict) else (
+                        block.model_dump() if hasattr(block, "model_dump") else {}
+                    )
+                    if block_dict.get("type") == "tool_result":
+                        tc = block_dict.get("content", "")
+                        if isinstance(tc, list):
+                            tc = " ".join(
+                                item.get("text", "") for item in tc
+                                if isinstance(item, dict) and item.get("type") == "text"
+                            )
+                        if "No tools needed for suggestion" in str(tc):
+                            suggestion_tool_ids.add(block_dict.get("tool_use_id", ""))
+        if suggestion_tool_ids:
+            logger.info(f"Filtering {len(suggestion_tool_ids)} suggestion-mode tool results from conversation")
+    if is_passthrough:
         logger.info("Passthrough mode: using Claude Code's system prompt as-is")
     elif is_haiku:
         logger.info("Haiku suggestion request: skipping phase prompts and tool instructions")
@@ -417,33 +418,39 @@ def convert_claude_to_openai(request: ClaudeMessagesRequest) -> OpenAIChatReques
     max_output_tokens = request.max_tokens
     logger.info(f"max_tokens from client: {max_output_tokens}")
 
-    if is_haiku:
-        max_output_tokens = min(max_output_tokens, 500)
-        logger.info(f"Haiku sub-task detected: max_tokens capped to {max_output_tokens}, thinking disabled")
-
-    # Detect compaction (conversation summary) requests
-    is_compaction = False
-    if openai_messages:
-        last_msg = openai_messages[-1]
-        last_content = last_msg.content if hasattr(last_msg, 'content') else ""
-        if isinstance(last_content, str) and "Your task is to create a detailed summary" in last_content:
-            is_compaction = True
-            logger.info("Compaction request detected: disabling thinking and tools")
-
-    # Use config setting for thinking mode (Qwen3-Coder-Next: False, Qwen3-Coder: True)
-    # Haiku and compaction always disable thinking regardless of config
-    if is_haiku or is_compaction:
-        enable_thinking = False
-    else:
+    if is_passthrough:
+        # Passthrough mode: pass through client values as-is
         enable_thinking = settings.enable_thinking
-    logger.info(f"enable_thinking: {enable_thinking} (is_haiku: {is_haiku}, is_compaction: {is_compaction})")
+        openai_tools = convert_claude_tools_to_openai(request.tools) if request.tools else None
+        temperature = request.temperature
+        top_p = request.top_p
+    else:
+        # Rewrite mode: apply model-specific defaults and filtering
+        if is_haiku:
+            max_output_tokens = min(max_output_tokens, 500)
+            logger.info(f"Haiku sub-task: max_tokens={max_output_tokens}")
 
-    # Native tool calling via OpenAI format
-    # Compaction requests don't need tools — just text summary output
-    openai_tools = convert_claude_tools_to_openai(request.tools) if request.tools and not is_haiku and not is_compaction else None
+        is_compaction = False
+        if openai_messages:
+            last_msg = openai_messages[-1]
+            last_content = last_msg.content if hasattr(last_msg, 'content') else ""
+            if isinstance(last_content, str) and "Your task is to create a detailed summary" in last_content:
+                is_compaction = True
+                logger.info("Compaction request detected")
+
+        if is_haiku or is_compaction:
+            enable_thinking = False
+        else:
+            enable_thinking = settings.enable_thinking
+
+        openai_tools = convert_claude_tools_to_openai(request.tools) if request.tools and not is_haiku and not is_compaction else None
+        temperature = request.temperature if request.temperature is not None else 1.0
+        top_p = request.top_p if request.top_p is not None else 0.95
+
+    logger.info(f"enable_thinking: {enable_thinking}")
+
     openai_tool_choice = convert_claude_tool_choice_to_openai(request.tool_choice) if openai_tools else None
 
-    # Log available tools
     if openai_tools:
         tool_names = [t.function.name for t in openai_tools]
         logger.info(f"Available tools ({len(tool_names)}): {tool_names}")
@@ -454,9 +461,8 @@ def convert_claude_to_openai(request: ClaudeMessagesRequest) -> OpenAIChatReques
         tools=openai_tools,
         tool_choice=openai_tool_choice,
         max_tokens=max_output_tokens,
-        # Qwen3-Coder-Next recommended: temperature=1.0, top_p=0.95
-        temperature=request.temperature if request.temperature is not None else 1.0,
-        top_p=request.top_p if request.top_p is not None else 0.95,
+        temperature=temperature,
+        top_p=top_p,
         stop=request.stop_sequences,
         stream=request.stream,
         chat_template_kwargs={"enable_thinking": enable_thinking},

@@ -45,21 +45,25 @@ from app.services.vllm_client import get_vllm_client
 logger = logging.getLogger(__name__)
 
 
-class RepetitionDetector:
-    """Detect token/pattern repetition in streaming output to prevent infinite loops."""
-
-    def __init__(self, token_threshold: int = 10, pattern_threshold: int = 5, pattern_max_len: int = 30):
-        self.recent_tokens: list[str] = []
-        self.recent_text = ""
-        self.token_threshold = token_threshold
-        self.pattern_threshold = pattern_threshold
-        self.pattern_max_len = pattern_max_len
-
-    def check(self, text: str) -> bool:
-        """Add text and return True if repetition is detected.
-        Currently disabled due to false positives with markdown tables and separators.
-        """
-        return False
+def _apply_pkill_protection(tool_name: str, params: dict) -> None:
+    """Protect proxy from pkill/killall targeting uvicorn."""
+    if tool_name == "Bash" and "command" in params:
+        cmd = params["command"]
+        m = re.search(r'pkill\s+-f\s+["\']([^"\']+)["\']', cmd)
+        if m and "uvicorn" in m.group(1):
+            proxy_pid = os.getpid()
+            pattern = m.group(1)
+            safe_kill = (
+                f'pgrep -f "{pattern}" | '
+                f'grep -v "^{proxy_pid}$" | '
+                f'xargs -r kill 2>/dev/null || true'
+            )
+            params["command"] = re.sub(
+                r'pkill\s+-f\s+["\'][^"\']+["\'](\s*\|\|\s*true)?',
+                safe_kill,
+                cmd,
+            )
+            logger.info(f"Rewrote pkill to protect proxy (PID {proxy_pid}): {params['command'][:200]}")
 
 
 def _fill_missing_tool_params(tool_name: str, params: dict) -> tuple[str, dict]:
@@ -136,24 +140,7 @@ def _fill_missing_tool_params(tool_name: str, params: dict) -> tuple[str, dict]:
                 params["command"] = f"cd {working_dir} && {cmd}"
                 logger.info(f"Auto-injected cd: {params['command'][:200]}")
 
-    # Protect proxy from pkill/killall targeting uvicorn
-    if tool_name == "Bash" and "command" in params:
-        cmd = params["command"]
-        m = re.search(r'pkill\s+-f\s+["\']([^"\']+)["\']', cmd)
-        if m and "uvicorn" in m.group(1):
-            proxy_pid = os.getpid()
-            pattern = m.group(1)
-            safe_kill = (
-                f'pgrep -f "{pattern}" | '
-                f'grep -v "^{proxy_pid}$" | '
-                f'xargs -r kill 2>/dev/null || true'
-            )
-            params["command"] = re.sub(
-                r'pkill\s+-f\s+["\'][^"\']+["\'](\s*\|\|\s*true)?',
-                safe_kill,
-                cmd,
-            )
-            logger.info(f"Rewrote pkill to protect proxy (PID {proxy_pid}): {params['command'][:200]}")
+    _apply_pkill_protection(tool_name, params)
 
     return tool_name, params
 
@@ -375,16 +362,17 @@ async def stream_response(
     tool_calls: dict[int, dict[str, Any]] = {}
     finish_reason = None
 
+    is_passthrough = get_settings().passthrough_system_prompt
     is_haiku = "haiku" in claude_request.model.lower()
 
-    # Early phase detection for tool checks
+    # Phase detection (rewrite mode only)
     current_phase = "normal"
-    if not get_settings().passthrough_system_prompt:
+    if not is_passthrough:
         current_phase = detect_phase_from_messages(claude_request.messages)
 
-    # Detect compaction requests — skip thinking_only_retry for these
+    # Compaction detection (rewrite mode only)
     is_compaction = False
-    if claude_request.messages:
+    if not is_passthrough and claude_request.messages:
         last_msg = claude_request.messages[-1]
         last_content = last_msg.get("content", "") if isinstance(last_msg, dict) else getattr(last_msg, "content", "")
         if isinstance(last_content, list):
@@ -396,11 +384,7 @@ async def stream_response(
         elif isinstance(last_content, str) and "Your task is to create a detailed summary" in last_content:
             is_compaction = True
     if is_compaction:
-        logger.info("Compaction request detected in stream_response: skipping thinking_only_retry")
-
-    # Repetition detection
-    repetition_detector = RepetitionDetector()
-    repetition_detected = False
+        logger.info("Compaction request detected in stream_response")
 
     try:
         # 1. message_start
@@ -423,19 +407,6 @@ async def stream_response(
                 if reasoning_content:
                     output_tokens += 1
                     thinking_token_count += 1
-
-                    if repetition_detector.check(reasoning_content):
-                        logger.warning(
-                            f"Repetition detected in reasoning at token {thinking_token_count}. "
-                            f"Last tokens: {repr(reasoning_content)}"
-                        )
-                        if thinking_block_started:
-                            event_data = build_content_block_stop_event(index=current_block_index)
-                            yield {"event": "content_block_stop", "data": json.dumps(event_data)}
-                            current_block_index += 1
-                        thinking_ended = True
-                        repetition_detected = True
-                        break
 
                     if not thinking_block_started:
                         event_data = build_thinking_block_start_event(index=current_block_index)
@@ -502,14 +473,6 @@ async def stream_response(
 
                     # Phase 2: After thinking - stream text directly
                     else:
-                        if repetition_detector.check(content):
-                            logger.warning(
-                                f"Repetition detected in text output at token {output_tokens}. "
-                                f"Last token: {repr(content)}"
-                            )
-                            repetition_detected = True
-                            break
-
                         full_text += content
                         if not text_block_started:
                             event_data = build_content_block_start_event(index=current_block_index)
@@ -518,9 +481,11 @@ async def stream_response(
                         event_data = build_content_block_delta_event(content, index=current_block_index)
                         yield {"event": "content_block_delta", "data": json.dumps(event_data)}
 
-                # Handle OpenAI native tool_calls (skip for suggestion mode)
-                # Buffer only - emit after stream completes (to apply auto-cd / path guard)
-                tool_calls_delta = delta.get("tool_calls", []) if not is_haiku else []
+                # Handle OpenAI native tool_calls
+                # Buffer only - emit after stream completes (to apply safety checks)
+                tool_calls_delta = delta.get("tool_calls", [])
+                if not is_passthrough and is_haiku:
+                    tool_calls_delta = []
                 for tc_delta in tool_calls_delta:
                     tc_index = tc_delta.get("index", 0)
                     if tc_index not in tool_calls:
@@ -549,33 +514,6 @@ async def stream_response(
                 input_tokens = usage.get("prompt_tokens", input_tokens)
                 output_tokens = usage.get("completion_tokens", output_tokens)
 
-        # If repetition was detected, close open blocks and end
-        if repetition_detected:
-            if text_block_started:
-                event_data = build_content_block_stop_event(index=current_block_index)
-                yield {"event": "content_block_stop", "data": json.dumps(event_data)}
-                current_block_index += 1
-            elif current_block_index == 0:
-                event_data = build_content_block_start_event(index=0)
-                yield {"event": "content_block_start", "data": json.dumps(event_data)}
-                event_data = build_content_block_stop_event(index=0)
-                yield {"event": "content_block_stop", "data": json.dumps(event_data)}
-                current_block_index += 1
-
-            event_data = build_message_delta_event(
-                stop_reason="end_turn",
-                input_tokens=input_tokens,
-                output_tokens=output_tokens,
-            )
-            yield {"event": "message_delta", "data": json.dumps(event_data)}
-            yield {"event": "message_stop", "data": json.dumps(build_message_stop_event())}
-
-            total_time = time.time() - start_time
-            logger.warning(
-                f"Stream terminated due to repetition: {output_tokens} tokens in {total_time:.2f}s"
-            )
-            return
-
         # Finalize: close any open blocks
         if thinking_block_started and not thinking_ended:
             event_data = build_content_block_stop_event(index=current_block_index)
@@ -589,7 +527,7 @@ async def stream_response(
             current_block_index += 1
             text_block_started = False
 
-        # Emit buffered OpenAI native tool_calls with transforms (auto-cd, path guard)
+        # Emit buffered OpenAI native tool_calls with safety checks
         streamed_tools = []
         for tc_index in sorted(tool_calls):
             tc_data = tool_calls[tc_index]
@@ -600,7 +538,10 @@ async def stream_response(
             except json.JSONDecodeError:
                 params = {}
 
-            tool_name, params = _fill_missing_tool_params(tool_name, params)
+            if is_passthrough:
+                _apply_pkill_protection(tool_name, params)
+            else:
+                tool_name, params = _fill_missing_tool_params(tool_name, params)
 
             check_error = _run_tool_checks(tool_name, params, current_phase)
             if check_error:
@@ -620,97 +561,87 @@ async def stream_response(
                 yield {"event": event_name, "data": json.dumps(event_data)}
             current_block_index += 1
 
-        # ResponseCheck loop
-        # - thinking-only retry: runs ALWAYS (regardless of passthrough mode)
-        # - completion verification: runs only in rewrite mode (phase prompts active)
-        is_passthrough = get_settings().passthrough_system_prompt
-        ctx = ResponseContext(
-            full_text=full_text,
-            has_tool_calls=bool(tool_calls or streamed_tools),
-            thinking_only=bool(
-                thinking_block_started
-                and not (text_block_started or streamed_tools or tool_calls)
-            ),
-            phase=current_phase,
-        )
-        for check_def, plugin in get_response_checks(current_phase):
-            # Skip all retries for compaction requests — thinking output is the summary
-            if is_compaction:
-                continue
-            # Skip phase-specific checks (completion verification) in passthrough mode
-            if is_passthrough and check_def.id != "thinking_only_retry":
-                continue
-            result = plugin.check(ctx)
-            if not result.triggered:
-                continue
-            logger.warning(
-                f"ResponseCheck '{check_def.id}' triggered (phase={current_phase})"
+        # ResponseCheck loop (rewrite mode only)
+        if not is_passthrough:
+            ctx = ResponseContext(
+                full_text=full_text,
+                has_tool_calls=bool(tool_calls or streamed_tools),
+                thinking_only=bool(
+                    thinking_block_started
+                    and not (text_block_started or streamed_tools or tool_calls)
+                ),
+                phase=current_phase,
             )
-            # Build retry request
-            prompt = result.retry_prompt or check_def.prompt
-            retry_messages = list(openai_request.messages)
-            if result.include_assistant_response and full_text:
-                retry_messages.append(
-                    OpenAIMessage(role="assistant", content=full_text)
-                )
-            if prompt and prompt.strip():
-                retry_messages.append(
-                    OpenAIMessage(role="user", content=prompt)
-                )
-            updates: dict = {"messages": retry_messages}
-            if result.retry_config:
-                updates.update(result.retry_config)
-            retry_request = openai_request.model_copy(update=updates)
-
-            # Execute retry with shared helper
-            retry_tool_names: list[str] = []
-            async for ev_name, ev_data in _stream_retry(
-                client, retry_request, current_block_index,
-                check_def.id, plugin, phase=current_phase,
-            ):
-                if ev_name == "__meta__":
-                    current_block_index = ev_data["block_index"]
-                    retry_tool_names = ev_data["tool_names"]
-                    for tn in retry_tool_names:
-                        streamed_tools.append({"name": tn})
-                else:
-                    yield {"event": ev_name, "data": json.dumps(ev_data)}
-
-            # 2nd retry: if thinking-disabled retry produced no tool calls,
-            # retry again with thinking ENABLED + tool-use nudge prompt
-            if (
-                check_def.id == "thinking_only_retry"
-                and not retry_tool_names
-            ):
+            for check_def, plugin in get_response_checks(current_phase):
+                if is_compaction:
+                    continue
+                result = plugin.check(ctx)
+                if not result.triggered:
+                    continue
                 logger.warning(
-                    "thinking_only_retry produced no tool calls, "
-                    "retrying with thinking enabled + tool nudge"
+                    f"ResponseCheck '{check_def.id}' triggered (phase={current_phase})"
                 )
-                nudge_messages = list(openai_request.messages)
-                nudge_messages.append(
-                    OpenAIMessage(
-                        role="user",
-                        content=(
-                            "You must call a tool now. Do NOT just output text. "
-                            "Review the available tools and call the appropriate one."
-                        ),
+                prompt = result.retry_prompt or check_def.prompt
+                retry_messages = list(openai_request.messages)
+                if result.include_assistant_response and full_text:
+                    retry_messages.append(
+                        OpenAIMessage(role="assistant", content=full_text)
                     )
-                )
-                nudge_request = openai_request.model_copy(
-                    update={"messages": nudge_messages}
-                )
+                if prompt and prompt.strip():
+                    retry_messages.append(
+                        OpenAIMessage(role="user", content=prompt)
+                    )
+                updates: dict = {"messages": retry_messages}
+                if result.retry_config:
+                    updates.update(result.retry_config)
+                retry_request = openai_request.model_copy(update=updates)
+
+                retry_tool_names: list[str] = []
                 async for ev_name, ev_data in _stream_retry(
-                    client, nudge_request, current_block_index,
-                    "thinking_only_retry_2nd", plugin, phase=current_phase,
+                    client, retry_request, current_block_index,
+                    check_def.id, plugin, phase=current_phase,
                 ):
                     if ev_name == "__meta__":
                         current_block_index = ev_data["block_index"]
-                        for tn in ev_data["tool_names"]:
+                        retry_tool_names = ev_data["tool_names"]
+                        for tn in retry_tool_names:
                             streamed_tools.append({"name": tn})
                     else:
                         yield {"event": ev_name, "data": json.dumps(ev_data)}
 
-            break  # Only one check retry per response
+                if (
+                    check_def.id == "thinking_only_retry"
+                    and not retry_tool_names
+                ):
+                    logger.warning(
+                        "thinking_only_retry produced no tool calls, "
+                        "retrying with thinking enabled + tool nudge"
+                    )
+                    nudge_messages = list(openai_request.messages)
+                    nudge_messages.append(
+                        OpenAIMessage(
+                            role="user",
+                            content=(
+                                "You must call a tool now. Do NOT just output text. "
+                                "Review the available tools and call the appropriate one."
+                            ),
+                        )
+                    )
+                    nudge_request = openai_request.model_copy(
+                        update={"messages": nudge_messages}
+                    )
+                    async for ev_name, ev_data in _stream_retry(
+                        client, nudge_request, current_block_index,
+                        "thinking_only_retry_2nd", plugin, phase=current_phase,
+                    ):
+                        if ev_name == "__meta__":
+                            current_block_index = ev_data["block_index"]
+                            for tn in ev_data["tool_names"]:
+                                streamed_tools.append({"name": tn})
+                        else:
+                            yield {"event": ev_name, "data": json.dumps(ev_data)}
+
+                break  # Only one check retry per response
 
         # If no content was emitted at all, emit empty text block
         if current_block_index == 0:
