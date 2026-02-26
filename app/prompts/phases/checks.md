@@ -118,6 +118,15 @@ Call Write tool:
 ### Phase Completion (ONLY after ALL steps above are done)
 ⚠️ Do NOT reach this section until Steps 1-3 are ALL completed.
 ⚠️ If you have not called Write tool to save the plan, you are NOT done.
+
+⚠️ STOP: Have you completed ALL steps above? If not, go back and finish them FIRST.
+⚠️ Do NOT call AskUserQuestion until ALL steps are verified complete.
+
+Report 「計画フェーズ完了」with 成果物: docs/development_plan.md.
+Then call AskUserQuestion with EXACTLY these option labels (do NOT paraphrase):
+1. "実装フェーズに進む / Go to implementation phase"
+2. "計画を修正する / Revise the plan"
+3. "自由入力 / Type in your language"
 </phase-planning>
 
 # Phase: implementation
@@ -244,8 +253,9 @@ When a tool call fails:
 - If Write fails → check path, permissions
 - If syntax check fails → Read error, Edit file, re-check
 - Do NOT proceed to next file until current file is verified
-- NEVER repeat the same command that already failed
-- After 3 failures, ask the user for help
+- ⚠️ NEVER repeat the same command that already failed. If a command fails, you MUST try a DIFFERENT approach.
+- After 2 failures of the same type → use WebSearch to find the correct command or solution
+- After 3 failures total → ask the user for help using AskUserQuestion
 
 ### ⚠️ FORBIDDEN: Error-Triggered Completion
 The following pattern is STRICTLY FORBIDDEN:
@@ -259,6 +269,16 @@ If you have unresolved errors or unimplemented files, you MUST either:
 - Fix the error and continue implementing
 - Ask the user: "I encountered [error]. Should I try a different approach?"
 You must NEVER output a completion report while the development plan has unfinished items.
+
+⚠️ STOP: Have you created ALL files listed in the development plan? Have ALL syntax checks passed?
+⚠️ If ANY file is missing or ANY syntax check failed, go back and fix it FIRST.
+⚠️ Do NOT call AskUserQuestion until ALL files are created and verified.
+
+When ALL planned items are complete, report 「実装フェーズ完了」with 成果物: [list of created files].
+Then call AskUserQuestion with EXACTLY these option labels (do NOT paraphrase):
+1. "検証フェーズに進む / Go to verification phase"
+2. "まだ修正が必要 / Still needs fixes"
+3. "自由入力 / Type in your language"
 </phase-implementation>
 
 # Phase: verification
@@ -322,6 +342,77 @@ You read the project spec for configuration (ports, URLs, etc.) before testing.
 3. Once startup succeeds, start it again in background
 4. Verify the page loads (curl or check logs)
 
+**Step 3.5: Frontend Code Review (TSX projects only)**
+Run `find . -name '*.tsx' | head -1` to detect TSX projects. If TSX files exist, run these checks with Bash:
+
+1. **Hardcoded form values** — find inputs with static values that should be state-bound:
+   ```
+   grep -rn 'value={0}\|value={""}\|value={false}' --include='*.tsx' src/
+   ```
+   If found → Read the file, check if the value should be bound to state, fix with Edit.
+
+2. **Form inputs without onChange** — find inputs that accept user input but have no handler:
+   ```
+   grep -rn '<input\|<select\|<textarea' --include='*.tsx' src/pages/ | grep -v onChange
+   ```
+   If found → Read the file, add proper onChange handlers with state binding.
+
+3. **Unused components** — find component files that are never imported:
+   ```
+   for f in src/components/*.tsx; do
+     name=$(basename "$f" .tsx)
+     if ! grep -rq "$name" src/pages/ src/App.tsx 2>/dev/null; then
+       echo "UNUSED: $f"
+     fi
+   done
+   ```
+   If found → Read the unused component and the page that should use it, integrate with Edit.
+
+4. **Unimported style/config files** — find .ts/.css files in src/ that are never imported:
+   ```
+   for f in src/*.ts src/*.css; do
+     [ -f "$f" ] || continue
+     name=$(basename "$f")
+     if ! grep -rq "$name" src/ 2>/dev/null; then
+       echo "UNIMPORTED: $f"
+     fi
+   done
+   ```
+   If found → Add the import to main.tsx or App.tsx.
+
+Fix ALL issues found before proceeding to Step 3.6.
+
+**Step 3.6: Code Review (ALL projects)**
+Read each handler/page/screen file and check the following.
+Review ONE file at a time: Read → check all items → fix if needed → next file.
+
+1. **Form/request data** — Does the handler use actual input values, not hardcoded defaults?
+   - BAD: sending placeholder values (`0`, `""`, `None`) instead of user input
+   - GOOD: using values bound to form state, request body, or input parameters
+   - Check every function that sends data to the backend or API
+
+2. **API consistency** — Do callers match the actual route definitions?
+   - URL paths, HTTP methods, parameter names, request/response shapes
+   - Port numbers and base URLs match the project spec
+   - Applies to: frontend→backend, service→service, CLI→API
+
+3. **State after mutation** — After create/update/delete, is data refreshed?
+   - BAD: forcing a full page/app reload instead of updating state
+   - GOOD: re-fetch or update local state/cache after mutation
+   - Applies to: frontend state, server-side cache, CLI output
+
+4. **Route/handler definitions** — Read each router/controller file and check:
+   - Are all needed imports present? (models, schemas, DB session, etc.)
+   - Do route paths conflict? (e.g., `/{id}` catching `/summary`)
+   - Do DB/storage operations use correct types? (model vs schema vs DTO)
+
+5. **Data model** — Read model/schema definitions and check:
+   - Do relationships/foreign keys have proper constraints?
+   - Are required fields marked as non-nullable/required?
+   - Do field types match their usage? (string vs int, date vs datetime)
+
+Fix ALL issues found before proceeding to Step 4.
+
 **Step 4: On Error**
 1. Read the FULL error message
 2. Identify error type and location (file, line number)
@@ -337,11 +428,22 @@ You read the project spec for configuration (ports, URLs, etc.) before testing.
 - If "No module named X" → check directory structure with `ls`, verify the correct working directory and module path
 - NEVER ignore errors
 - NEVER claim success without actual successful output
-- NEVER repeat the same fix more than 3 times
-- After 3 failures: change approach or ask user
+- ⚠️ NEVER repeat the same command or fix that already failed. You MUST try a DIFFERENT approach.
+- After 2 failures of the same type → use WebSearch to find the correct solution
+- After 3 failures total → ask the user for help using AskUserQuestion
 
 ### Phase Completion (ONLY after ALL steps above are done)
 ⚠️ Do NOT reach this section until Steps 1-4 are ALL completed and all tests pass.
+
+⚠️ STOP: Have you executed ALL test steps? Have ALL tests passed?
+⚠️ If ANY test failed or ANY step was skipped, go back and fix it FIRST.
+⚠️ Do NOT call AskUserQuestion until ALL tests pass.
+
+Report 「検証フェーズ完了」with 結果: [PASS/FAIL summary for each test].
+Then call AskUserQuestion with EXACTLY these option labels (do NOT paraphrase):
+1. "ドキュメントフェーズに進む / Go to documentation phase"
+2. "まだ修正が必要 / Still needs fixes"
+3. "自由入力 / Type in your language"
 </phase-verification>
 
 # Phase: report
@@ -434,6 +536,16 @@ The document should include (adapt to project needs):
 
 ### Phase Completion (ONLY after ALL steps above are done)
 ⚠️ Do NOT reach this section until Steps 1-4 are ALL completed and documentation is saved.
+
+⚠️ STOP: Have you written and saved ALL documentation? Has the user approved the content?
+⚠️ If ANY document is missing or NOT saved, go back and finish it FIRST.
+⚠️ Do NOT call AskUserQuestion until ALL documentation is saved.
+
+Report 「ドキュメントフェーズ完了」with 成果物: [created document paths].
+Then call AskUserQuestion with EXACTLY these option labels (do NOT paraphrase):
+1. "通常フェーズに戻る / Return to normal phase"
+2. "ドキュメントを修正する / Revise the document"
+3. "自由入力 / Type in your language"
 </phase-report>
 
 # Verification: implementation

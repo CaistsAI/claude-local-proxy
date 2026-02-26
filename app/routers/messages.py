@@ -1,7 +1,6 @@
 """Messages router - Claude API compatible endpoints."""
 import json
 import logging
-import os
 import re
 import time
 from typing import Any
@@ -12,7 +11,6 @@ from sse_starlette.sse import EventSourceResponse
 
 from app.models.claude import (
     ClaudeMessagesRequest,
-    ClaudeMessagesResponse,
     CountTokensRequest,
     CountTokensResponse,
 )
@@ -31,128 +29,20 @@ from app.services.converter import (
     convert_openai_to_claude,
     generate_message_id,
     get_working_dir,
+    serialize_request_for_tokenize,
 )
 from app.config import get_settings
 from app.models.openai import OpenAIMessage
-from app.prompts.phase_config import (
-    detect_phase_from_messages,
-    get_response_checks,
-    get_tool_checks_for,
+from app.pipeline import (
+    ResponseCheckContext,
+    ToolCallContext,
+    get_mode,
+    run_response_checks,
+    run_tool_pipeline,
 )
-from app.prompts.plugins import ResponseContext
 from app.services.vllm_client import get_vllm_client
 
 logger = logging.getLogger(__name__)
-
-
-def _apply_pkill_protection(tool_name: str, params: dict) -> None:
-    """Protect proxy from pkill/killall targeting uvicorn."""
-    if tool_name == "Bash" and "command" in params:
-        cmd = params["command"]
-        m = re.search(r'pkill\s+-f\s+["\']([^"\']+)["\']', cmd)
-        if m and "uvicorn" in m.group(1):
-            proxy_pid = os.getpid()
-            pattern = m.group(1)
-            safe_kill = (
-                f'pgrep -f "{pattern}" | '
-                f'grep -v "^{proxy_pid}$" | '
-                f'xargs -r kill 2>/dev/null || true'
-            )
-            params["command"] = re.sub(
-                r'pkill\s+-f\s+["\'][^"\']+["\'](\s*\|\|\s*true)?',
-                safe_kill,
-                cmd,
-            )
-            logger.info(f"Rewrote pkill to protect proxy (PID {proxy_pid}): {params['command'][:200]}")
-
-
-def _fill_missing_tool_params(tool_name: str, params: dict) -> tuple[str, dict]:
-    """
-    Fill in missing required parameters for known Claude Code tools.
-    Also corrects tool name when the LLM uses the wrong one.
-
-    Returns (corrected_tool_name, corrected_params).
-    """
-    # Fix misnamed tools: model calls "Task" with TaskOutput params
-    if tool_name == "Task" and "task_id" in params and "prompt" not in params:
-        tool_name = "TaskOutput"
-
-    if tool_name == "Task":
-        if "description" not in params and "prompt" in params:
-            words = params["prompt"].split()[:5]
-            params["description"] = " ".join(words)
-        if "subagent_type" not in params:
-            params["subagent_type"] = "general-purpose"
-
-    elif tool_name == "Bash":
-        if "command" not in params and "cmd" in params:
-            params["command"] = params.pop("cmd")
-
-    elif tool_name == "Read":
-        if "file_path" not in params and "path" in params:
-            params["file_path"] = params.pop("path")
-        # Fix tmp task output paths: Claude Code converts _ to - in directory names
-        fp = params.get("file_path", "")
-        if fp.startswith("/tmp/claude-") and not os.path.exists(fp):
-            fixed = re.sub(r'^(/tmp/claude-\d+/)(.+)', lambda m: m.group(1) + m.group(2).rsplit('/', 1)[0].replace('_', '-') + '/' + m.group(2).rsplit('/', 1)[-1] if '/' in m.group(2) else m.group(1) + m.group(2).replace('_', '-'), fp)
-            if fixed != fp and os.path.exists(fixed):
-                logger.info(f"Fixed tmp path: {fp} -> {fixed}")
-                params["file_path"] = fixed
-
-    elif tool_name == "Write":
-        if "file_path" not in params and "path" in params:
-            params["file_path"] = params.pop("path")
-
-    elif tool_name == "Edit":
-        if "file_path" not in params and "path" in params:
-            params["file_path"] = params.pop("path")
-
-    elif tool_name == "Glob":
-        if "pattern" not in params and "glob" in params:
-            params["pattern"] = params.pop("glob")
-
-    elif tool_name == "Grep":
-        if "pattern" not in params and "query" in params:
-            params["pattern"] = params.pop("query")
-
-    elif tool_name == "TodoWrite":
-        if "todos" not in params:
-            params["todos"] = []
-
-    elif tool_name == "TaskOutput":
-        if "task_id" not in params and "id" in params:
-            params["task_id"] = params.pop("id")
-        if "block" in params and isinstance(params["block"], str):
-            params["block"] = params["block"].lower() in ("true", "1", "yes")
-        if "timeout" in params and isinstance(params["timeout"], str):
-            try:
-                params["timeout"] = int(params["timeout"])
-            except ValueError:
-                params["timeout"] = 30000
-
-    # Auto-inject cd for Bash commands (rewrite mode only)
-    # In passthrough mode, Claude Code manages working directory itself.
-    if not get_settings().passthrough_system_prompt:
-        working_dir = get_working_dir()
-        if tool_name == "Bash" and working_dir and "command" in params:
-            cmd = params["command"]
-            if working_dir.lower() not in cmd.lower():
-                params["command"] = f"cd {working_dir} && {cmd}"
-                logger.info(f"Auto-injected cd: {params['command'][:200]}")
-
-    _apply_pkill_protection(tool_name, params)
-
-    return tool_name, params
-
-
-def _run_tool_checks(tool_name: str, params: dict, phase: str = "normal") -> str | None:
-    """Run all tool checks. Returns error message if blocked, None if OK."""
-    for check_def, plugin in get_tool_checks_for(tool_name, phase):
-        result = plugin.check(tool_name, params, get_working_dir())
-        if not result.allowed:
-            logger.warning(f"ToolCheck '{check_def.id}' blocked: {tool_name}")
-            return result.error_message
-    return None
 
 
 def _emit_tool_call_events(tool_name, tool_id, params, current_block_index):
@@ -176,6 +66,8 @@ async def _stream_retry(client, request, start_block_index, label, plugin=None, 
     Final sentinel: ("__meta__", {"block_index": ..., "tool_names": [...]})
     """
     import uuid
+
+    mode = get_mode()
 
     retry_buffer = ""
     retry_tool_calls: dict[int, dict] = {}
@@ -230,25 +122,31 @@ async def _stream_retry(client, request, start_block_index, label, plugin=None, 
         except json.JSONDecodeError:
             params = {}
 
-        tool_name, params = _fill_missing_tool_params(tool_name, params)
+        tc_ctx = ToolCallContext(
+            tool_name=tool_name,
+            tool_id=tool_id,
+            params=params,
+            working_dir=get_working_dir(),
+            phase=phase,
+        )
+        run_tool_pipeline(tc_ctx, mode)
 
-        check_error = _run_tool_checks(tool_name, params, phase)
-        if check_error:
-            logger.warning(f"ToolCheck blocked ({label}): {tool_name}")
+        if tc_ctx.blocked:
+            logger.warning(f"ToolCheck blocked ({label}): {tc_ctx.tool_name}")
             event_data = build_content_block_start_event(index=block_index)
             yield ("content_block_start", event_data)
-            event_data = build_content_block_delta_event(check_error, index=block_index)
+            event_data = build_content_block_delta_event(tc_ctx.error_message, index=block_index)
             yield ("content_block_delta", event_data)
             event_data = build_content_block_stop_event(index=block_index)
             yield ("content_block_stop", event_data)
             block_index += 1
             continue
 
-        logger.info(f"Retry '{label}' tool call: {tool_name}({params})")
-        for ev_name, ev_data in _emit_tool_call_events(tool_name, tool_id, params, block_index):
+        logger.info(f"Retry '{label}' tool call: {tc_ctx.tool_name}({tc_ctx.params})")
+        for ev_name, ev_data in _emit_tool_call_events(tc_ctx.tool_name, tc_ctx.tool_id, tc_ctx.params, block_index):
             yield (ev_name, ev_data)
         block_index += 1
-        tool_names.append(tool_name)
+        tool_names.append(tc_ctx.tool_name)
 
     # If nothing was produced, emit empty text block
     if block_index == start_block_index:
@@ -278,11 +176,7 @@ router = APIRouter()
 
 @router.post("/messages")
 async def create_message(request: Request):
-    """
-    Create a message (Claude API compatible).
-
-    Supports both streaming and non-streaming modes.
-    """
+    """Create a message (Claude API compatible)."""
     try:
         body = await request.json()
         claude_request = ClaudeMessagesRequest(**body)
@@ -329,13 +223,7 @@ async def stream_response(
     openai_request,
     client,
 ):
-    """
-    Stream response in Claude SSE format.
-
-    Text content is streamed directly. Tool calls arrive via OpenAI native
-    tool_calls in the delta and are emitted after the stream completes
-    (to apply auto-cd / path guard transforms).
-    """
+    """Stream response in Claude SSE format."""
     import uuid
 
     message_id = generate_message_id()
@@ -344,7 +232,6 @@ async def stream_response(
     start_time = time.time()
     first_token_time = None
 
-    # Track content blocks and state
     current_block_index = 0
     thinking_content = ""
     thinking_block_started = False
@@ -352,22 +239,22 @@ async def stream_response(
     think_buffer = ""
     thinking_token_count = 0
 
-    # Whether we've started a text content block for incremental streaming
     text_block_started = False
-
-    # Accumulate full text for completion detection
     full_text = ""
 
-    # OpenAI native tool_calls
     tool_calls: dict[int, dict[str, Any]] = {}
     finish_reason = None
 
-    is_passthrough = get_settings().passthrough_system_prompt
+    mode = get_mode()
+    is_passthrough = mode == "passthrough"
     is_haiku = "haiku" in claude_request.model.lower()
+    settings = get_settings()
+    thinking_enabled = settings.enable_thinking and not is_haiku
 
     # Phase detection (rewrite mode only)
     current_phase = "normal"
     if not is_passthrough:
+        from app.prompts.phase_config import detect_phase_from_messages
         current_phase = detect_phase_from_messages(claude_request.messages)
 
     # Compaction detection (rewrite mode only)
@@ -387,8 +274,17 @@ async def stream_response(
         logger.info("Compaction request detected in stream_response")
 
     try:
-        # 1. message_start
-        event_data = build_message_start_event(message_id, claude_request.model)
+        # 1. message_start — count input tokens via vLLM tokenize endpoint
+        try:
+            request_text = serialize_request_for_tokenize(claude_request)
+            token_count = await client.tokenize(request_text)
+            # Apply 2x inflation so Claude Code triggers compaction earlier
+            reported_start_tokens = token_count * 2
+            logger.info(f"Tokenized input: {token_count} tokens (reported={reported_start_tokens})")
+        except Exception as e:
+            logger.warning(f"Tokenize failed, using 0: {e}")
+            reported_start_tokens = 0
+        event_data = build_message_start_event(message_id, claude_request.model, input_tokens=reported_start_tokens)
         yield {"event": "message_start", "data": json.dumps(event_data)}
 
         # Stream from vLLM
@@ -404,7 +300,7 @@ async def stream_response(
 
                 # Handle reasoning_content from vLLM reasoning parser
                 reasoning_content = delta.get("reasoning_content", "")
-                if reasoning_content:
+                if reasoning_content and thinking_enabled:
                     output_tokens += 1
                     thinking_token_count += 1
 
@@ -422,57 +318,65 @@ async def stream_response(
                 if content:
                     output_tokens += 1
 
-                    # Phase 1: Thinking phase (before </think>)
-                    if not thinking_ended:
-                        think_buffer += content
-                        thinking_token_count += 1
+                    if thinking_enabled:
+                        # Phase 1: Thinking phase (before </think>)
+                        if not thinking_ended:
+                            think_buffer += content
+                            thinking_token_count += 1
 
-                        if "</think>" in think_buffer:
-                            parts = think_buffer.split("</think>", 1)
-                            thinking_part = parts[0]
-                            text_part = parts[1] if len(parts) > 1 else ""
+                            if "</think>" in think_buffer:
+                                parts = think_buffer.split("</think>", 1)
+                                thinking_part = parts[0]
+                                text_part = parts[1] if len(parts) > 1 else ""
 
-                            if not thinking_block_started:
-                                event_data = build_thinking_block_start_event(index=current_block_index)
-                                yield {"event": "content_block_start", "data": json.dumps(event_data)}
-                                thinking_block_started = True
-
-                            already_emitted = len(thinking_content)
-                            new_thinking = thinking_part[already_emitted:]
-                            if new_thinking:
-                                thinking_content += new_thinking
-                                event_data = build_thinking_delta_event(new_thinking, index=current_block_index)
-                                yield {"event": "content_block_delta", "data": json.dumps(event_data)}
-
-                            if thinking_block_started:
-                                event_data = build_content_block_stop_event(index=current_block_index)
-                                yield {"event": "content_block_stop", "data": json.dumps(event_data)}
-                                current_block_index += 1
-
-                            thinking_ended = True
-                            think_buffer = ""
-
-                            # Emit any text that came after </think> in the same chunk
-                            if text_part.strip():
-                                full_text += text_part
-                                if not text_block_started:
-                                    event_data = build_content_block_start_event(index=current_block_index)
+                                if not thinking_block_started:
+                                    event_data = build_thinking_block_start_event(index=current_block_index)
                                     yield {"event": "content_block_start", "data": json.dumps(event_data)}
-                                    text_block_started = True
-                                event_data = build_content_block_delta_event(text_part, index=current_block_index)
-                                yield {"event": "content_block_delta", "data": json.dumps(event_data)}
-                        else:
-                            # Still in thinking, stream it
-                            if not thinking_block_started:
-                                event_data = build_thinking_block_start_event(index=current_block_index)
-                                yield {"event": "content_block_start", "data": json.dumps(event_data)}
-                                thinking_block_started = True
-                            thinking_content += content
-                            event_data = build_thinking_delta_event(content, index=current_block_index)
-                            yield {"event": "content_block_delta", "data": json.dumps(event_data)}
+                                    thinking_block_started = True
 
-                    # Phase 2: After thinking - stream text directly
+                                already_emitted = len(thinking_content)
+                                new_thinking = thinking_part[already_emitted:]
+                                if new_thinking:
+                                    thinking_content += new_thinking
+                                    event_data = build_thinking_delta_event(new_thinking, index=current_block_index)
+                                    yield {"event": "content_block_delta", "data": json.dumps(event_data)}
+
+                                if thinking_block_started:
+                                    event_data = build_content_block_stop_event(index=current_block_index)
+                                    yield {"event": "content_block_stop", "data": json.dumps(event_data)}
+                                    current_block_index += 1
+
+                                thinking_ended = True
+                                think_buffer = ""
+
+                                if text_part.strip():
+                                    full_text += text_part
+                                    if not text_block_started:
+                                        event_data = build_content_block_start_event(index=current_block_index)
+                                        yield {"event": "content_block_start", "data": json.dumps(event_data)}
+                                        text_block_started = True
+                                    event_data = build_content_block_delta_event(text_part, index=current_block_index)
+                                    yield {"event": "content_block_delta", "data": json.dumps(event_data)}
+                            else:
+                                if not thinking_block_started:
+                                    event_data = build_thinking_block_start_event(index=current_block_index)
+                                    yield {"event": "content_block_start", "data": json.dumps(event_data)}
+                                    thinking_block_started = True
+                                thinking_content += content
+                                event_data = build_thinking_delta_event(content, index=current_block_index)
+                                yield {"event": "content_block_delta", "data": json.dumps(event_data)}
+
+                        # Phase 2: After thinking - stream text directly
+                        else:
+                            full_text += content
+                            if not text_block_started:
+                                event_data = build_content_block_start_event(index=current_block_index)
+                                yield {"event": "content_block_start", "data": json.dumps(event_data)}
+                                text_block_started = True
+                            event_data = build_content_block_delta_event(content, index=current_block_index)
+                            yield {"event": "content_block_delta", "data": json.dumps(event_data)}
                     else:
+                        # Thinking disabled — stream all content as text directly
                         full_text += content
                         if not text_block_started:
                             event_data = build_content_block_start_event(index=current_block_index)
@@ -482,14 +386,12 @@ async def stream_response(
                         yield {"event": "content_block_delta", "data": json.dumps(event_data)}
 
                 # Handle OpenAI native tool_calls
-                # Buffer only - emit after stream completes (to apply safety checks)
                 tool_calls_delta = delta.get("tool_calls", [])
                 if not is_passthrough and is_haiku:
                     tool_calls_delta = []
                 for tc_delta in tool_calls_delta:
                     tc_index = tc_delta.get("index", 0)
                     if tc_index not in tool_calls:
-                        # Close open text block before tool_use blocks
                         if text_block_started:
                             event_data = build_content_block_stop_event(index=current_block_index)
                             yield {"event": "content_block_stop", "data": json.dumps(event_data)}
@@ -520,14 +422,13 @@ async def stream_response(
             yield {"event": "content_block_stop", "data": json.dumps(event_data)}
             current_block_index += 1
 
-        # Close open text block before emitting tool calls
         if text_block_started:
             event_data = build_content_block_stop_event(index=current_block_index)
             yield {"event": "content_block_stop", "data": json.dumps(event_data)}
             current_block_index += 1
             text_block_started = False
 
-        # Emit buffered OpenAI native tool_calls with safety checks
+        # Emit buffered tool_calls via pipeline
         streamed_tools = []
         for tc_index in sorted(tool_calls):
             tc_data = tool_calls[tc_index]
@@ -538,110 +439,108 @@ async def stream_response(
             except json.JSONDecodeError:
                 params = {}
 
-            if is_passthrough:
-                _apply_pkill_protection(tool_name, params)
-            else:
-                tool_name, params = _fill_missing_tool_params(tool_name, params)
+            tc_ctx = ToolCallContext(
+                tool_name=tool_name,
+                tool_id=tool_id,
+                params=params,
+                working_dir=get_working_dir(),
+                phase=current_phase,
+            )
+            run_tool_pipeline(tc_ctx, mode)
 
-            check_error = _run_tool_checks(tool_name, params, current_phase)
-            if check_error:
+            if tc_ctx.blocked:
                 event_data = build_content_block_start_event(index=current_block_index)
                 yield {"event": "content_block_start", "data": json.dumps(event_data)}
-                event_data = build_content_block_delta_event(check_error, index=current_block_index)
+                event_data = build_content_block_delta_event(tc_ctx.error_message, index=current_block_index)
                 yield {"event": "content_block_delta", "data": json.dumps(event_data)}
                 event_data = build_content_block_stop_event(index=current_block_index)
                 yield {"event": "content_block_stop", "data": json.dumps(event_data)}
                 current_block_index += 1
                 continue
 
-            logger.info(f"Tool call: {tool_name}({params})")
-            streamed_tools.append({"name": tool_name})
+            logger.info(f"Tool call: {tc_ctx.tool_name}({tc_ctx.params})")
+            streamed_tools.append({"name": tc_ctx.tool_name})
 
-            for event_name, event_data in _emit_tool_call_events(tool_name, tool_id, params, current_block_index):
+            for event_name, event_data in _emit_tool_call_events(tc_ctx.tool_name, tc_ctx.tool_id, tc_ctx.params, current_block_index):
                 yield {"event": event_name, "data": json.dumps(event_data)}
             current_block_index += 1
 
-        # ResponseCheck loop (rewrite mode only)
-        if not is_passthrough:
-            ctx = ResponseContext(
-                full_text=full_text,
-                has_tool_calls=bool(tool_calls or streamed_tools),
-                thinking_only=bool(
-                    thinking_block_started
-                    and not (text_block_started or streamed_tools or tool_calls)
-                ),
-                phase=current_phase,
-            )
-            for check_def, plugin in get_response_checks(current_phase):
-                if is_compaction:
-                    continue
-                result = plugin.check(ctx)
-                if not result.triggered:
-                    continue
-                logger.warning(
-                    f"ResponseCheck '{check_def.id}' triggered (phase={current_phase})"
-                )
-                prompt = result.retry_prompt or check_def.prompt
-                retry_messages = list(openai_request.messages)
-                if result.include_assistant_response and full_text:
-                    retry_messages.append(
-                        OpenAIMessage(role="assistant", content=full_text)
-                    )
-                if prompt and prompt.strip():
-                    retry_messages.append(
-                        OpenAIMessage(role="user", content=prompt)
-                    )
-                updates: dict = {"messages": retry_messages}
-                if result.retry_config:
-                    updates.update(result.retry_config)
-                retry_request = openai_request.model_copy(update=updates)
+        # Response check pipeline
+        resp_ctx = ResponseCheckContext(
+            full_text=full_text,
+            has_tool_calls=bool(tool_calls or streamed_tools),
+            thinking_only=bool(
+                thinking_block_started
+                and not (text_block_started or streamed_tools or tool_calls)
+            ),
+            phase=current_phase,
+            is_compaction=is_compaction,
+        )
+        run_response_checks(resp_ctx, mode)
 
-                retry_tool_names: list[str] = []
+        if resp_ctx.triggered:
+            logger.warning(
+                f"ResponseCheck '{resp_ctx.check_id}' triggered (phase={current_phase})"
+            )
+            prompt = resp_ctx.retry_prompt
+            retry_messages = list(openai_request.messages)
+            if resp_ctx.include_assistant_response and full_text:
+                retry_messages.append(
+                    OpenAIMessage(role="assistant", content=full_text)
+                )
+            if prompt and prompt.strip():
+                retry_messages.append(
+                    OpenAIMessage(role="user", content=prompt)
+                )
+            updates: dict = {"messages": retry_messages}
+            if resp_ctx.retry_config:
+                updates.update(resp_ctx.retry_config)
+            retry_request = openai_request.model_copy(update=updates)
+
+            retry_tool_names: list[str] = []
+            async for ev_name, ev_data in _stream_retry(
+                client, retry_request, current_block_index,
+                resp_ctx.check_id, resp_ctx.plugin, phase=current_phase,
+            ):
+                if ev_name == "__meta__":
+                    current_block_index = ev_data["block_index"]
+                    retry_tool_names = ev_data["tool_names"]
+                    for tn in retry_tool_names:
+                        streamed_tools.append({"name": tn})
+                else:
+                    yield {"event": ev_name, "data": json.dumps(ev_data)}
+
+            if (
+                resp_ctx.check_id == "thinking_only_retry"
+                and not retry_tool_names
+            ):
+                logger.warning(
+                    "thinking_only_retry produced no tool calls, "
+                    "retrying with thinking enabled + tool nudge"
+                )
+                nudge_messages = list(openai_request.messages)
+                nudge_messages.append(
+                    OpenAIMessage(
+                        role="user",
+                        content=(
+                            "You must call a tool now. Do NOT just output text. "
+                            "Review the available tools and call the appropriate one."
+                        ),
+                    )
+                )
+                nudge_request = openai_request.model_copy(
+                    update={"messages": nudge_messages}
+                )
                 async for ev_name, ev_data in _stream_retry(
-                    client, retry_request, current_block_index,
-                    check_def.id, plugin, phase=current_phase,
+                    client, nudge_request, current_block_index,
+                    "thinking_only_retry_2nd", resp_ctx.plugin, phase=current_phase,
                 ):
                     if ev_name == "__meta__":
                         current_block_index = ev_data["block_index"]
-                        retry_tool_names = ev_data["tool_names"]
-                        for tn in retry_tool_names:
+                        for tn in ev_data["tool_names"]:
                             streamed_tools.append({"name": tn})
                     else:
                         yield {"event": ev_name, "data": json.dumps(ev_data)}
-
-                if (
-                    check_def.id == "thinking_only_retry"
-                    and not retry_tool_names
-                ):
-                    logger.warning(
-                        "thinking_only_retry produced no tool calls, "
-                        "retrying with thinking enabled + tool nudge"
-                    )
-                    nudge_messages = list(openai_request.messages)
-                    nudge_messages.append(
-                        OpenAIMessage(
-                            role="user",
-                            content=(
-                                "You must call a tool now. Do NOT just output text. "
-                                "Review the available tools and call the appropriate one."
-                            ),
-                        )
-                    )
-                    nudge_request = openai_request.model_copy(
-                        update={"messages": nudge_messages}
-                    )
-                    async for ev_name, ev_data in _stream_retry(
-                        client, nudge_request, current_block_index,
-                        "thinking_only_retry_2nd", plugin, phase=current_phase,
-                    ):
-                        if ev_name == "__meta__":
-                            current_block_index = ev_data["block_index"]
-                            for tn in ev_data["tool_names"]:
-                                streamed_tools.append({"name": tn})
-                        else:
-                            yield {"event": ev_name, "data": json.dumps(ev_data)}
-
-                break  # Only one check retry per response
 
         # If no content was emitted at all, emit empty text block
         if current_block_index == 0:
@@ -658,9 +557,13 @@ async def stream_response(
         elif finish_reason == "length":
             stop_reason = "max_tokens"
 
+        # Report inflated input_tokens to Claude Code so compaction triggers
+        # before the model becomes too slow to respond usefully.
+        reported_input_tokens = input_tokens * 2
+
         event_data = build_message_delta_event(
             stop_reason=stop_reason,
-            input_tokens=input_tokens,
+            input_tokens=reported_input_tokens,
             output_tokens=output_tokens,
         )
         yield {"event": "message_delta", "data": json.dumps(event_data)}
@@ -668,7 +571,7 @@ async def stream_response(
 
         total_time = time.time() - start_time
         tokens_per_sec = output_tokens / total_time if total_time > 0 else 0
-        logger.info(f"Stream complete: {output_tokens} tokens in {total_time:.2f}s ({tokens_per_sec:.1f} tok/s)")
+        logger.info(f"Stream complete: input={input_tokens} (reported={reported_input_tokens}) output={output_tokens} tokens in {total_time:.2f}s ({tokens_per_sec:.1f} tok/s)")
 
     except Exception as e:
         logger.error(f"Streaming error: {e}", exc_info=True)
@@ -681,11 +584,7 @@ async def stream_response(
 
 @router.post("/messages/count_tokens")
 async def count_tokens(request: Request):
-    """
-    Count tokens for a message (Claude API compatible).
-
-    Uses tiktoken for approximate token counting.
-    """
+    """Count tokens for a message (Claude API compatible)."""
     try:
         body = await request.json()
         count_request = CountTokensRequest(**body)

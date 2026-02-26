@@ -72,6 +72,20 @@ class VLLMClient:
                             logger.warning(f"Failed to parse chunk: {e}")
                             continue
 
+    async def tokenize(self, text: str) -> int:
+        """Count tokens using vLLM's tokenize endpoint."""
+        # /tokenize is outside /v1, so strip /v1 suffix from base_url
+        base = self.base_url.removesuffix("/v1").removesuffix("/v1/")
+        url = f"{base}/tokenize"
+        settings = get_settings()
+        payload = {"model": settings.default_vllm_model, "prompt": text}
+
+        async with httpx.AsyncClient(timeout=self.timeout) as client:
+            response = await client.post(url, json=payload)
+            response.raise_for_status()
+            data = response.json()
+            return data.get("count", 0)
+
     async def check_health(self) -> bool:
         """Check if vLLM backend is healthy."""
         try:
