@@ -128,6 +128,7 @@ def _load_filters() -> None:
         patch_task_instructions,
     )
     from app.filters.tool import (
+        block_cd_command,
         fix_tool_params,
         git_safety_check,
         path_guard_check,
@@ -172,12 +173,14 @@ def _load_filters() -> None:
     TOOL_FILTERS.update({
         "passthrough": [
             pkill_protection,
+            block_cd_command,
             path_guard_check,
             git_safety_check,
         ],
         "rewrite": [
             fix_tool_params,
             pkill_protection,
+            block_cd_command,
             path_guard_check,
             git_safety_check,
         ],

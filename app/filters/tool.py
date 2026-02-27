@@ -113,15 +113,18 @@ def pkill_protection(ctx: ToolCallContext) -> None:
         logger.info(f"Rewrote pkill to protect proxy (PID {proxy_pid}): {ctx.params['command'][:200]}")
 
 
-def auto_inject_cd(ctx: ToolCallContext) -> None:
-    """Auto-inject cd for Bash commands (rewrite mode only)."""
-    if ctx.tool_name != "Bash" or not ctx.working_dir or "command" not in ctx.params:
+def block_cd_command(ctx: ToolCallContext) -> None:
+    """Block cd commands in Bash to prevent working directory mismatch."""
+    if ctx.tool_name != "Bash" or "command" not in ctx.params:
         return
-
     cmd = ctx.params["command"]
-    if ctx.working_dir.lower() not in cmd.lower():
-        ctx.params["command"] = f"cd {ctx.working_dir} && {cmd}"
-        logger.info(f"Auto-injected cd: {ctx.params['command'][:200]}")
+    if re.match(r'^\s*cd\s+', cmd) or re.search(r'[;&|]\s*cd\s+', cmd):
+        ctx.blocked = True
+        ctx.error_message = (
+            f"Error: 'cd' is not allowed. Working directory: {ctx.working_dir}\n"
+            f"Use relative paths from the working directory, or absolute paths.\n"
+            f"Example: 'backend/venv/bin/python backend/app/main.py'"
+        )
 
 
 def path_guard_check(ctx: ToolCallContext) -> None:

@@ -17,6 +17,11 @@
 - [x] WORKING DIRECTORY: All file_path in Read/Write/Edit/Glob/Grep use RELATIVE paths from your working directory.
   - Example: src/main.py, docs/plan.md (NOT absolute paths)
   - Bash commands also start from your working directory.
+- [x] BASH CD PROHIBITION: NEVER use `cd` in Bash commands. The working directory is already set.
+  - Use relative paths from the working directory for all commands.
+  - Example: `backend/venv/bin/python -m py_compile backend/app/main.py`
+  - For venv: use `backend/venv/bin/python` (NOT `source backend/venv/bin/activate && python`)
+  - For npm: use `npx --prefix frontend ...` or `npm --prefix frontend ...`
 - [x] BASH COMMANDS: Before running Bash commands, understand the directory structure first.
   - Verify paths, module names, and working directories before executing.
   - If a command fails, do NOT retry the same command. Check the directory structure and fix the command.
