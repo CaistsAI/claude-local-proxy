@@ -1,6 +1,6 @@
 services:
   vllm:
-    image: nvcr.io/nvidia/vllm:26.01-py3
+    image: vllm/vllm-openai:qwen3_5-cu130
     container_name: vllm-llm
     network_mode: host
     ipc: host
@@ -17,18 +17,18 @@ services:
       - 8.8.8.8
       - 8.8.4.4
     command: >
-      vllm serve Qwen/Qwen3-Coder-Next-FP8
+      Qwen/Qwen3.5-27B-FP8
       --host 0.0.0.0
       --port 8000
       --tensor-parallel-size 1
       --max-model-len 200000
       --gpu-memory-utilization 0.80
       --max-num-seqs 2
-      --enable-prefix-caching
-      --trust-remote-code
+      --enforce-eager
+      --language-model-only
       --enable-auto-tool-choice
       --tool-call-parser qwen3_coder
-      --kv-cache-dtype fp8
+      --reasoning-parser qwen3
     deploy:
       resources:
         reservations:

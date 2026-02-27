@@ -314,9 +314,9 @@ def apply_sampling_params(ctx: RequestContext) -> None:
         ctx.temperature = ctx.request.temperature
         ctx.top_p = ctx.request.top_p
     else:
-        ctx.temperature = ctx.request.temperature if ctx.request.temperature is not None else 1.0
+        ctx.temperature = ctx.request.temperature if ctx.request.temperature is not None else 0.6
         ctx.top_p = ctx.request.top_p if ctx.request.top_p is not None else 0.95
-        ctx.top_k = 40
+        ctx.top_k = 20
 
     logger.info(f"max_tokens from client: {ctx.max_tokens}, top_k: {ctx.top_k}")
 
