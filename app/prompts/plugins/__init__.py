@@ -94,4 +94,5 @@ def _ensure_plugins_loaded() -> None:
         git_safety,
         completion_verifier,
         thinking_only_handler,
+        stall_detector,
     )

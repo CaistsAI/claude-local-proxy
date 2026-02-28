@@ -47,6 +47,7 @@ class RequestContext:
     top_p: float | None = None
     top_k: int | None = None
     enable_thinking: bool = False
+    thinking_budget: int | None = None
     vllm_model: str = ""
 
     def build_openai_request(self) -> OpenAIChatRequest:
@@ -64,6 +65,7 @@ class RequestContext:
             stream=self.request.stream,
             stream_options={"include_usage": True} if self.request.stream else None,
             chat_template_kwargs={"enable_thinking": self.enable_thinking},
+            thinking_budget=self.thinking_budget,
         )
 
 
@@ -113,7 +115,6 @@ def _load_filters() -> None:
         return
 
     from app.filters.request import (
-        apply_haiku_limits,
         apply_sampling_params,
         apply_thinking_config,
         build_phase_prompt,
@@ -123,20 +124,20 @@ def _load_filters() -> None:
         detect_compaction,
         detect_model_type,
         extract_system_prompt,
-        filter_suggestion_tools,
         map_model,
         patch_task_instructions,
     )
     from app.filters.tool import (
-        block_cd_command,
+        fix_cd_paths,
+        block_proxy_kill,
         fix_tool_params,
         git_safety_check,
         path_guard_check,
-        pkill_protection,
     )
     from app.filters.response import (
         thinking_only_retry,
         completion_verify,
+        stall_detect,
     )
 
     global REQUEST_FILTERS, TOOL_FILTERS, RESPONSE_FILTERS
@@ -157,14 +158,12 @@ def _load_filters() -> None:
             extract_system_prompt,
             cache_working_dir,
             detect_model_type,
-            filter_suggestion_tools,
             build_phase_prompt,
             patch_task_instructions,
             convert_messages,
             convert_tools,
             map_model,
             detect_compaction,
-            apply_haiku_limits,
             apply_thinking_config,
             apply_sampling_params,
         ],
@@ -172,15 +171,15 @@ def _load_filters() -> None:
 
     TOOL_FILTERS.update({
         "passthrough": [
-            pkill_protection,
-            block_cd_command,
+            block_proxy_kill,
+            fix_cd_paths,
             path_guard_check,
             git_safety_check,
         ],
         "rewrite": [
             fix_tool_params,
-            pkill_protection,
-            block_cd_command,
+            block_proxy_kill,
+            fix_cd_paths,
             path_guard_check,
             git_safety_check,
         ],
@@ -191,6 +190,7 @@ def _load_filters() -> None:
         "rewrite": [
             thinking_only_retry,
             completion_verify,
+            stall_detect,
         ],
     })
 

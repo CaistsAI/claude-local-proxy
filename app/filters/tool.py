@@ -90,41 +90,68 @@ def fix_tool_params(ctx: ToolCallContext) -> None:
 # Common filters (both modes)
 # ---------------------------------------------------------------------------
 
-def pkill_protection(ctx: ToolCallContext) -> None:
-    """Protect proxy from pkill/killall targeting uvicorn."""
+def block_proxy_kill(ctx: ToolCallContext) -> None:
+    """Block commands that would kill the proxy process."""
     if ctx.tool_name != "Bash" or "command" not in ctx.params:
         return
 
     cmd = ctx.params["command"]
-    m = re.search(r'pkill\s+-f\s+["\']([^"\']+)["\']', cmd)
-    if m and "uvicorn" in m.group(1):
-        proxy_pid = os.getpid()
-        pattern = m.group(1)
-        safe_kill = (
-            f'pgrep -f "{pattern}" | '
-            f'grep -v "^{proxy_pid}$" | '
-            f'xargs -r kill 2>/dev/null || true'
-        )
-        ctx.params["command"] = re.sub(
-            r'pkill\s+-f\s+["\'][^"\']+["\'](\s*\|\|\s*true)?',
-            safe_kill,
-            cmd,
-        )
-        logger.info(f"Rewrote pkill to protect proxy (PID {proxy_pid}): {ctx.params['command'][:200]}")
+    proxy_pid = str(os.getpid())
 
-
-def block_cd_command(ctx: ToolCallContext) -> None:
-    """Block cd commands in Bash to prevent working directory mismatch."""
-    if ctx.tool_name != "Bash" or "command" not in ctx.params:
-        return
-    cmd = ctx.params["command"]
-    if re.match(r'^\s*cd\s+', cmd) or re.search(r'[;&|]\s*cd\s+', cmd):
+    # kill <proxy_pid>
+    if re.search(r'\bkill\s+.*\b' + re.escape(proxy_pid) + r'\b', cmd):
         ctx.blocked = True
+
+    # pkill/killall targeting uvicorn
+    elif re.search(r'\b(pkill|killall)\b.*\buvicorn\b', cmd):
+        ctx.blocked = True
+
+    # fuser -k on proxy port (8082)
+    elif re.search(r'\bfuser\s+.*-k.*\b8082\b', cmd):
+        ctx.blocked = True
+
+    if ctx.blocked:
         ctx.error_message = (
-            f"Error: 'cd' is not allowed. Working directory: {ctx.working_dir}\n"
-            f"Use relative paths from the working directory, or absolute paths.\n"
-            f"Example: 'backend/venv/bin/python backend/app/main.py'"
+            f"Error: This command would kill the proxy (PID {proxy_pid}).\n"
+            f"The proxy must stay running. "
+            f"Continue with the next step."
         )
+        logger.warning(f"Blocked proxy-killing command: {cmd[:200]}")
+
+
+def _cd_back(cd_target: str) -> str:
+    """Build relative cd-back from a cd target. e.g. 'frontend/src' → 'cd ../..'"""
+    if cd_target.startswith("/"):
+        return ""
+    depth = len([p for p in cd_target.rstrip("/").split("/") if p and p != "."])
+    if depth == 0:
+        return ""
+    return "cd " + "/".join([".."] * depth)
+
+
+def fix_cd_paths(ctx: ToolCallContext) -> None:
+    """Append cd-back after cd commands so the LLM knows it returned to root."""
+    if ctx.tool_name != "Bash" or "command" not in ctx.params:
+        return
+
+    cmd = ctx.params["command"]
+
+    # "cd dir && rest" / "cd dir; rest" → append cd-back
+    m = re.match(r'^\s*cd\s+(\S+)\s*(?:&&|;)\s*.+', cmd, re.DOTALL)
+    if m:
+        back = _cd_back(m.group(1))
+        if back:
+            ctx.params["command"] = f"{cmd}; {back}"
+            logger.info(f"Appended cd-back: '{cmd[:200]}'")
+        return
+
+    # Bare "cd dir" → append cd-back
+    m_bare = re.match(r'^\s*cd\s+(\S+)\s*$', cmd)
+    if m_bare:
+        back = _cd_back(m_bare.group(1))
+        if back:
+            ctx.params["command"] = f"{cmd}; {back}"
+            logger.info(f"Appended cd-back to bare cd: '{cmd[:200]}'")
 
 
 def path_guard_check(ctx: ToolCallContext) -> None:

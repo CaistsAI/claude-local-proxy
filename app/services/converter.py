@@ -186,6 +186,26 @@ def serialize_request_for_tokenize(request: ClaudeMessagesRequest) -> str:
     return "\n".join(parts)
 
 
+def serialize_messages_for_tokenize(request: ClaudeMessagesRequest) -> str:
+    """Serialize only the messages (no system prompt, no tools) for tokenization."""
+    parts = []
+    for msg in request.messages:
+        m = msg if isinstance(msg, dict) else (msg.model_dump() if hasattr(msg, "model_dump") else {})
+        content = m.get("content", "")
+        if isinstance(content, str):
+            parts.append(content)
+        elif isinstance(content, list):
+            for block in content:
+                b = block if isinstance(block, dict) else (block.model_dump() if hasattr(block, "model_dump") else {})
+                for key in ("text", "content"):
+                    val = b.get(key, "")
+                    if val:
+                        parts.append(str(val))
+                if b.get("input"):
+                    parts.append(json.dumps(b["input"]))
+    return "\n".join(parts)
+
+
 def build_message_start_event(message_id: str, model: str, input_tokens: int = 0) -> dict[str, Any]:
     """Build message_start SSE event data."""
     return {

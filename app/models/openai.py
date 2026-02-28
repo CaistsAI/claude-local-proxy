@@ -46,6 +46,7 @@ class OpenAIChatRequest(BaseModel):
     tools: list[OpenAITool] | None = None
     tool_choice: str | dict[str, Any] | None = None
     chat_template_kwargs: dict[str, Any] | None = None
+    thinking_budget: int | None = None
 
 
 class OpenAIChoice(BaseModel):

@@ -29,6 +29,7 @@ from app.services.converter import (
     convert_openai_to_claude,
     generate_message_id,
     get_working_dir,
+    serialize_messages_for_tokenize,
     serialize_request_for_tokenize,
 )
 from app.config import get_settings
@@ -174,6 +175,16 @@ async def _stream_retry(client, request, start_block_index, label, plugin=None, 
 router = APIRouter()
 
 
+async def _empty_stream(model: str):
+    """Return an empty streaming response for suggestion/haiku requests."""
+    message_id = generate_message_id()
+    yield {"event": "message_start", "data": json.dumps(build_message_start_event(message_id, model))}
+    yield {"event": "content_block_start", "data": json.dumps(build_content_block_start_event(index=0))}
+    yield {"event": "content_block_stop", "data": json.dumps(build_content_block_stop_event(index=0))}
+    yield {"event": "message_delta", "data": json.dumps(build_message_delta_event(stop_reason="end_turn"))}
+    yield {"event": "message_stop", "data": json.dumps(build_message_stop_event())}
+
+
 @router.post("/messages")
 async def create_message(request: Request):
     """Create a message (Claude API compatible)."""
@@ -182,6 +193,25 @@ async def create_message(request: Request):
         claude_request = ClaudeMessagesRequest(**body)
 
         logger.info(f"Received request for model: {claude_request.model}")
+
+        # Suggestion/haiku requests: return empty response immediately
+        if "haiku" in claude_request.model.lower():
+            logger.info("Haiku/suggestion request: returning empty response")
+            if claude_request.stream:
+                return EventSourceResponse(
+                    _empty_stream(claude_request.model),
+                    media_type="text/event-stream",
+                )
+            else:
+                return JSONResponse(content={
+                    "id": generate_message_id(),
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [],
+                    "model": claude_request.model,
+                    "stop_reason": "end_turn",
+                    "usage": {"input_tokens": 0, "output_tokens": 0},
+                })
 
         openai_request = convert_claude_to_openai(claude_request)
 
@@ -249,7 +279,6 @@ async def stream_response(
     is_passthrough = mode == "passthrough"
     is_haiku = "haiku" in claude_request.model.lower()
     settings = get_settings()
-    thinking_enabled = settings.enable_thinking and not is_haiku
 
     # Phase detection (rewrite mode only)
     current_phase = "normal"
@@ -273,14 +302,18 @@ async def stream_response(
     if is_compaction:
         logger.info("Compaction request detected in stream_response")
 
+    thinking_enabled = settings.enable_thinking and not is_haiku and not is_compaction
+
     try:
         # 1. message_start — count input tokens via vLLM tokenize endpoint
         try:
+            messages_text = serialize_messages_for_tokenize(claude_request)
+            messages_tokens = await client.tokenize(messages_text)
             request_text = serialize_request_for_tokenize(claude_request)
             token_count = await client.tokenize(request_text)
-            # Apply 2x inflation so Claude Code triggers compaction earlier
-            reported_start_tokens = token_count * 2
-            logger.info(f"Tokenized input: {token_count} tokens (reported={reported_start_tokens})")
+            fixed_tokens = token_count - messages_tokens  # system + tools
+            reported_start_tokens = fixed_tokens + messages_tokens * settings.token_inflation
+            logger.info(f"Tokenized input: {token_count} (messages={messages_tokens}, fixed={fixed_tokens}, reported={reported_start_tokens})")
         except Exception as e:
             logger.warning(f"Tokenize failed, using 0: {e}")
             reported_start_tokens = 0
@@ -387,8 +420,6 @@ async def stream_response(
 
                 # Handle OpenAI native tool_calls
                 tool_calls_delta = delta.get("tool_calls", [])
-                if not is_passthrough and is_haiku:
-                    tool_calls_delta = []
                 for tc_delta in tool_calls_delta:
                     tc_index = tc_delta.get("index", 0)
                     if tc_index not in tool_calls:
@@ -471,7 +502,7 @@ async def stream_response(
             has_tool_calls=bool(tool_calls or streamed_tools),
             thinking_only=bool(
                 thinking_block_started
-                and not (text_block_started or streamed_tools or tool_calls)
+                and not (full_text or streamed_tools or tool_calls)
             ),
             phase=current_phase,
             is_compaction=is_compaction,
@@ -557,9 +588,8 @@ async def stream_response(
         elif finish_reason == "length":
             stop_reason = "max_tokens"
 
-        # Report inflated input_tokens to Claude Code so compaction triggers
-        # before the model becomes too slow to respond usefully.
-        reported_input_tokens = input_tokens * 2
+        # Reuse the start-of-stream inflated count (messages-only inflation).
+        reported_input_tokens = reported_start_tokens
 
         event_data = build_message_delta_event(
             stop_reason=stop_reason,

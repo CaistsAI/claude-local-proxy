@@ -299,12 +299,22 @@ def map_model(ctx: RequestContext) -> None:
 
 
 def apply_thinking_config(ctx: RequestContext) -> None:
-    """Set enable_thinking based on mode and model type."""
+    """Set enable_thinking and thinking_budget based on mode, model type, and phase."""
     if ctx.is_haiku or ctx.is_compaction:
         ctx.enable_thinking = False
+        ctx.thinking_budget = None
     else:
         ctx.enable_thinking = ctx.settings.enable_thinking
-    logger.info(f"enable_thinking: {ctx.enable_thinking}")
+        if ctx.enable_thinking:
+            THINKING_BUDGETS = {
+                "planning": 8000,
+                "verification": 8000,
+                "normal": 4000,
+                "implementation": 2000,
+                "report": 4000,
+            }
+            ctx.thinking_budget = THINKING_BUDGETS.get(ctx.phase, 4000)
+    logger.info(f"enable_thinking: {ctx.enable_thinking}, thinking_budget: {ctx.thinking_budget}, phase: {ctx.phase}")
 
 
 def apply_sampling_params(ctx: RequestContext) -> None:

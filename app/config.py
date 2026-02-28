@@ -35,6 +35,11 @@ class Settings(BaseSettings):
     # Models that support thinking (e.g. Qwen3-Coder) can set to true
     enable_thinking: bool = False
 
+    # Token count inflation multiplier reported to Claude Code.
+    # Higher values trigger compaction sooner, preventing long-context degradation.
+    # Example: 4 means 25K actual tokens are reported as 100K.
+    token_inflation: int = 4
+
     # Model mapping: Claude model name -> Backend model name
     # Default uses environment variable DEFAULT_VLLM_MODEL
     # This mapping is checked first, then falls back to default_vllm_model
@@ -43,6 +48,7 @@ class Settings(BaseSettings):
     class Config:
         env_file = ".env"
         env_file_encoding = "utf-8"
+        extra = "ignore"
 
 
 @lru_cache

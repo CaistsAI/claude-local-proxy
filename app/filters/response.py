@@ -63,3 +63,28 @@ def completion_verify(ctx: ResponseCheckContext) -> None:
             ctx.include_assistant_response = result.include_assistant_response
             ctx.plugin = plugin
             return
+
+
+def stall_detect(ctx: ResponseCheckContext) -> None:
+    """Trigger retry when action-phase response has no tool calls (stalled)."""
+    from app.prompts.plugins import get_plugin_class
+
+    cls = get_plugin_class("stall_detector")
+    if not cls:
+        return
+
+    plugin = cls({})
+    plugin_ctx = ResponseContext(
+        full_text=ctx.full_text,
+        has_tool_calls=ctx.has_tool_calls,
+        thinking_only=ctx.thinking_only,
+        phase=ctx.phase,
+    )
+    result = plugin.check(plugin_ctx)
+    if result.triggered:
+        logger.warning(f"Stall detected in {ctx.phase} phase, triggering retry")
+        ctx.triggered = True
+        ctx.check_id = f"stall_detect_{ctx.phase}"
+        ctx.retry_prompt = "Do not explain or report status. Continue with the next step immediately. Call the appropriate tool now."
+        ctx.retry_config = None
+        ctx.include_assistant_response = True
