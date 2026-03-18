@@ -1,0 +1,290 @@
+{
+  "Bash": {
+    "description": "Executes a given bash command with optional timeout. The command argument is required.",
+    "input_schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["command"],
+      "properties": {
+        "command": { "type": "string", "description": "The command to execute" },
+        "timeout": { "type": "number", "description": "Optional timeout in milliseconds (max 600000)" },
+        "description": { "type": "string", "description": "Clear, concise description of what this command does" },
+        "run_in_background": { "type": "boolean", "description": "Set to true to run this command in the background" }
+      }
+    }
+  },
+  "Read": {
+    "description": "Reads a file from the local filesystem. The file_path parameter must be an absolute path.",
+    "input_schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["file_path"],
+      "properties": {
+        "file_path": { "type": "string", "description": "The absolute path to the file to read" },
+        "offset": { "type": "number", "description": "The line number to start reading from" },
+        "limit": { "type": "number", "description": "The number of lines to read" },
+        "pages": { "type": "string", "description": "Page range for PDF files (e.g., '1-5')" }
+      }
+    }
+  },
+  "Write": {
+    "description": "Writes a file to the local filesystem. Overwrites existing files.",
+    "input_schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["file_path", "content"],
+      "properties": {
+        "file_path": { "type": "string", "description": "The absolute path to the file to write" },
+        "content": { "type": "string", "description": "The content to write to the file" }
+      }
+    }
+  },
+  "Edit": {
+    "description": "Performs exact string replacements in files.",
+    "input_schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["file_path", "old_string", "new_string"],
+      "properties": {
+        "file_path": { "type": "string", "description": "The absolute path to the file to modify" },
+        "old_string": { "type": "string", "description": "The text to replace" },
+        "new_string": { "type": "string", "description": "The text to replace it with" },
+        "replace_all": { "type": "boolean", "default": false, "description": "Replace all occurrences of old_string" }
+      }
+    }
+  },
+  "Glob": {
+    "description": "Fast file pattern matching tool. Supports glob patterns like '**/*.js'.",
+    "input_schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["pattern"],
+      "properties": {
+        "pattern": { "type": "string", "description": "The glob pattern to match files against" },
+        "path": { "type": "string", "description": "The directory to search in" }
+      }
+    }
+  },
+  "Grep": {
+    "description": "A powerful search tool built on ripgrep. Supports full regex syntax.",
+    "input_schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["pattern"],
+      "properties": {
+        "pattern": { "type": "string", "description": "The regular expression pattern to search for" },
+        "path": { "type": "string", "description": "File or directory to search in" },
+        "glob": { "type": "string", "description": "Glob pattern to filter files (e.g. '*.js')" },
+        "type": { "type": "string", "description": "File type to search (e.g., 'js', 'py')" },
+        "output_mode": { "type": "string", "enum": ["content", "files_with_matches", "count"], "description": "Output mode. Defaults to 'files_with_matches'." },
+        "-i": { "type": "boolean", "description": "Case insensitive search" },
+        "-n": { "type": "boolean", "description": "Show line numbers in output" },
+        "-A": { "type": "number", "description": "Number of lines to show after each match" },
+        "-B": { "type": "number", "description": "Number of lines to show before each match" },
+        "-C": { "type": "number", "description": "Alias for context" },
+        "context": { "type": "number", "description": "Number of lines to show before and after each match" },
+        "multiline": { "type": "boolean", "description": "Enable multiline mode. Default: false." },
+        "head_limit": { "type": "number", "description": "Limit output to first N lines/entries" },
+        "offset": { "type": "number", "description": "Skip first N lines/entries before applying head_limit" }
+      }
+    }
+  },
+  "Task": {
+    "description": "Launch a new agent to handle complex, multi-step tasks autonomously.",
+    "input_schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["description", "prompt", "subagent_type"],
+      "properties": {
+        "description": { "type": "string", "description": "A short (3-5 word) description of the task" },
+        "prompt": { "type": "string", "description": "The task for the agent to perform" },
+        "subagent_type": { "type": "string", "description": "The type of specialized agent to use" },
+        "model": { "type": "string", "enum": ["sonnet", "opus", "haiku"], "description": "Optional model to use for this agent" },
+        "resume": { "type": "string", "description": "Optional agent ID to resume from" },
+        "run_in_background": { "type": "boolean", "description": "Set to true to run in the background" },
+        "max_turns": { "type": "integer", "description": "Maximum number of agentic turns", "exclusiveMinimum": 0 }
+      }
+    }
+  },
+  "TaskOutput": {
+    "description": "Retrieves output from a running or completed task.",
+    "input_schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["task_id", "block", "timeout"],
+      "properties": {
+        "task_id": { "type": "string", "description": "The task ID to get output from" },
+        "block": { "type": "boolean", "default": true, "description": "Whether to wait for completion" },
+        "timeout": { "type": "number", "default": 30000, "description": "Max wait time in ms", "minimum": 0, "maximum": 600000 }
+      }
+    }
+  },
+  "AskUserQuestion": {
+    "description": "Ask the user questions during execution to gather preferences or clarify instructions.",
+    "input_schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["questions"],
+      "properties": {
+        "questions": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 4,
+          "description": "Questions to ask the user (1-4 questions)",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["question", "header", "options", "multiSelect"],
+            "properties": {
+              "question": { "type": "string", "description": "The complete question to ask the user" },
+              "header": { "type": "string", "description": "Very short label displayed as a chip/tag (max 12 chars)" },
+              "multiSelect": { "type": "boolean", "default": false, "description": "Allow multiple options to be selected" },
+              "options": {
+                "type": "array",
+                "minItems": 2,
+                "maxItems": 4,
+                "description": "The available choices",
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["label", "description"],
+                  "properties": {
+                    "label": { "type": "string", "description": "The display text for this option" },
+                    "description": { "type": "string", "description": "Explanation of what this option means" }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "ExitPlanMode": {
+    "description": "Signal that your plan is complete and ready for user approval.",
+    "input_schema": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  "EnterPlanMode": {
+    "description": "Transition into plan mode to explore the codebase and design an implementation approach.",
+    "input_schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {}
+    }
+  },
+  "WebFetch": {
+    "description": "Fetches content from a specified URL and processes it using an AI model.",
+    "input_schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["url", "prompt"],
+      "properties": {
+        "url": { "type": "string", "format": "uri", "description": "The URL to fetch content from" },
+        "prompt": { "type": "string", "description": "The prompt to run on the fetched content" }
+      }
+    }
+  },
+  "WebSearch": {
+    "description": "Search the web and use the results to inform responses.",
+    "input_schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["query"],
+      "properties": {
+        "query": { "type": "string", "minLength": 2, "description": "The search query to use" },
+        "allowed_domains": { "type": "array", "items": { "type": "string" }, "description": "Only include results from these domains" },
+        "blocked_domains": { "type": "array", "items": { "type": "string" }, "description": "Never include results from these domains" }
+      }
+    }
+  },
+  "NotebookEdit": {
+    "description": "Replaces the contents of a specific cell in a Jupyter notebook.",
+    "input_schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["notebook_path", "new_source"],
+      "properties": {
+        "notebook_path": { "type": "string", "description": "The absolute path to the Jupyter notebook file" },
+        "new_source": { "type": "string", "description": "The new source for the cell" },
+        "cell_id": { "type": "string", "description": "The ID of the cell to edit" },
+        "cell_type": { "type": "string", "enum": ["code", "markdown"], "description": "The type of the cell" },
+        "edit_mode": { "type": "string", "enum": ["replace", "insert", "delete"], "description": "The type of edit to make" }
+      }
+    }
+  },
+  "Skill": {
+    "description": "Execute a skill within the main conversation.",
+    "input_schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["skill"],
+      "properties": {
+        "skill": { "type": "string", "description": "The skill name (e.g., 'commit', 'review-pr')" },
+        "args": { "type": "string", "description": "Optional arguments for the skill" }
+      }
+    }
+  },
+  "TaskCreate": {
+    "description": "Create a structured task in the task list.",
+    "input_schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["subject", "description"],
+      "properties": {
+        "subject": { "type": "string", "description": "A brief title for the task" },
+        "description": { "type": "string", "description": "A detailed description of what needs to be done" },
+        "activeForm": { "type": "string", "description": "Present continuous form shown in spinner when in_progress" }
+      }
+    }
+  },
+  "TaskGet": {
+    "description": "Retrieve a task by its ID from the task list.",
+    "input_schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["taskId"],
+      "properties": {
+        "taskId": { "type": "string", "description": "The ID of the task to retrieve" }
+      }
+    }
+  },
+  "TaskUpdate": {
+    "description": "Update a task in the task list.",
+    "input_schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["taskId"],
+      "properties": {
+        "taskId": { "type": "string", "description": "The ID of the task to update" },
+        "status": { "type": "string", "enum": ["pending", "in_progress", "completed", "deleted"], "description": "New status for the task" },
+        "subject": { "type": "string", "description": "New subject for the task" },
+        "description": { "type": "string", "description": "New description for the task" },
+        "activeForm": { "type": "string", "description": "Present continuous form shown in spinner" },
+        "owner": { "type": "string", "description": "New owner for the task" },
+        "addBlocks": { "type": "array", "items": { "type": "string" }, "description": "Task IDs that this task blocks" },
+        "addBlockedBy": { "type": "array", "items": { "type": "string" }, "description": "Task IDs that block this task" }
+      }
+    }
+  },
+  "TaskList": {
+    "description": "List all tasks in the task list.",
+    "input_schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {}
+    }
+  },
+  "TaskStop": {
+    "description": "Stops a running background task by its ID.",
+    "input_schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "task_id": { "type": "string", "description": "The ID of the background task to stop" }
+      }
+    }
+  }
+}

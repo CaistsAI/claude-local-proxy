@@ -14,13 +14,20 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-# Cache for working directory extracted from Claude Code's system prompt.
-_cached_working_dir: str | None = None
+# Working directory for path_guard.
+# Updated only by main session requests; subagent requests are ignored.
+# Detection: main session = "You are Claude Code", subagent = "You are an agent for Claude Code"
+_project_root: str | None = None
 
 
 def get_working_dir() -> str | None:
-    """Return the cached working directory."""
-    return _cached_working_dir
+    """Return the project root directory for path_guard."""
+    return _project_root
+
+
+def _is_subagent(system_content: str) -> bool:
+    """Detect if this request is from a Task subagent (not the main session)."""
+    return "You are an agent for Claude Code" in system_content
 
 
 # ---------------------------------------------------------------------------
@@ -122,49 +129,39 @@ def extract_system_prompt(ctx: RequestContext) -> None:
 
 
 def cache_working_dir(ctx: RequestContext) -> None:
-    """Extract and cache working directory from system prompt."""
-    global _cached_working_dir
-    if _cached_working_dir is None:
-        m = re.search(r'Primary working directory:\s*(\S+)', ctx.system_content)
-        if m:
-            _cached_working_dir = m.group(1)
-            logger.info(f"Cached working directory: {_cached_working_dir}")
-    ctx.working_dir = _cached_working_dir
+    """Extract working directory from system prompt and track project root.
+
+    Only main session requests update _project_root.
+    Subagent requests (detected by "You are an agent for Claude Code") are ignored.
+    """
+    global _project_root
+    m = re.search(r'Primary working directory:\s*(\S+)', ctx.system_content)
+    if not m:
+        ctx.working_dir = _project_root
+        return
+
+    current_dir = m.group(1)
+
+    if _is_subagent(ctx.system_content):
+        logger.info(f"Subagent request: working_dir={current_dir} (project_root={_project_root})")
+        ctx.working_dir = _project_root
+        return
+
+    # Main session — update project root
+    if _project_root != current_dir:
+        logger.info(f"Project root: {_project_root} -> {current_dir}")
+        _project_root = current_dir
+
+    ctx.working_dir = _project_root
 
 
 def detect_model_type(ctx: RequestContext) -> None:
     """Detect if this is a haiku (lightweight) request."""
     ctx.is_haiku = "haiku" in ctx.request.model.lower()
 
-    # Debug: dump incoming messages summary
-    for idx, msg in enumerate(ctx.request.messages):
-        if isinstance(msg, dict):
-            _role = msg.get("role", "?")
-            _content = msg.get("content", "")
-        else:
-            _role = getattr(msg, "role", "?")
-            _content = getattr(msg, "content", "")
-        if isinstance(_content, str):
-            _preview = _content[:150].replace("\n", "\\n")
-        elif isinstance(_content, list):
-            _types = [
-                (b.get("type", "?") if isinstance(b, dict) else getattr(b, "type", "?"))
-                for b in _content[:5]
-            ]
-            _first_text = ""
-            for b in _content:
-                b_dict = b if isinstance(b, dict) else (b.model_dump() if hasattr(b, "model_dump") else {})
-                if b_dict.get("type") == "text":
-                    _first_text = str(b_dict.get("text", ""))[:150].replace("\n", "\\n")
-                    break
-            _preview = f"blocks={len(_content)} types={_types} first_text={_first_text}"
-        else:
-            _preview = str(_content)[:150]
-        logger.info(f"MSG[{idx}] role={_role} {_preview}")
-
 
 def convert_messages(ctx: RequestContext) -> None:
-    """Convert Claude messages to OpenAI format, applying suggestion_tool_ids filtering."""
+    """Convert Claude messages to OpenAI format."""
     # Add system message
     if ctx.system_content:
         logger.info(f"System prompt length: {len(ctx.system_content)} chars")
@@ -186,9 +183,6 @@ def convert_messages(ctx: RequestContext) -> None:
                 block_dict = block if isinstance(block, dict) else block.model_dump()
                 if block_dict.get("type") == "tool_result":
                     tool_use_id = block_dict.get("tool_use_id", "")
-                    if tool_use_id in ctx.suggestion_tool_ids:
-                        logger.info(f"Filtered suggestion-mode tool_result (id={tool_use_id})")
-                        continue
                     tool_content = block_dict.get("content", "")
                     if isinstance(tool_content, list):
                         tool_content = " ".join(
@@ -218,8 +212,6 @@ def convert_messages(ctx: RequestContext) -> None:
                 if block_dict.get("type") == "text":
                     text_parts.append(block_dict.get("text", ""))
                 elif block_dict.get("type") == "tool_use":
-                    if block_dict.get("id", "") in ctx.suggestion_tool_ids:
-                        continue
                     tool_calls.append({
                         "id": block_dict.get("id", ""),
                         "type": "function",
@@ -248,6 +240,12 @@ def convert_tools(ctx: RequestContext) -> None:
     if not ctx.request.tools:
         return
 
+    # In rewrite mode, exclude tools configured in playbook.md
+    excluded: set[str] = set()
+    if not ctx.settings.passthrough_system_prompt:
+        from app.prompts.phase_config import get_excluded_tools
+        excluded = get_excluded_tools()
+
     openai_tools = []
     for tool in ctx.request.tools:
         if isinstance(tool, dict):
@@ -258,6 +256,9 @@ def convert_tools(ctx: RequestContext) -> None:
             name = tool.name
             description = tool.description
             input_schema = tool.input_schema
+
+        if name in excluded:
+            continue
 
         openai_tools.append(
             OpenAITool(
@@ -271,6 +272,12 @@ def convert_tools(ctx: RequestContext) -> None:
         )
 
     ctx.openai_tools = openai_tools if openai_tools else None
+    input_count = len(ctx.request.tools) if ctx.request.tools else 0
+    output_count = len(openai_tools)
+    tool_names = [ot.function.name for ot in openai_tools]
+    logger.info(f"Available tools ({output_count}): {tool_names}")
+    if input_count != output_count:
+        logger.warning(f"Tools filtered: {input_count} -> {output_count} (excluded: {excluded})")
 
     # Convert tool_choice
     if ctx.openai_tools and ctx.request.tool_choice:
@@ -286,9 +293,6 @@ def convert_tools(ctx: RequestContext) -> None:
         else:
             ctx.openai_tool_choice = "auto"
 
-    if ctx.openai_tools:
-        tool_names = [t.function.name for t in ctx.openai_tools]
-        logger.info(f"Available tools ({len(tool_names)}): {tool_names}")
 
 
 def map_model(ctx: RequestContext) -> None:
@@ -296,6 +300,51 @@ def map_model(ctx: RequestContext) -> None:
     ctx.vllm_model = ctx.settings.model_mapping.get(
         ctx.request.model, ctx.settings.default_vllm_model
     )
+
+
+def _inject_to_system(ctx: RequestContext, _label: str, value: str) -> None:
+    """Generic handler: append text value to system prompt."""
+    ctx.system_content = ctx.system_content + "\n\n" + value
+
+
+# ---------------------------------------------------------------------------
+# Runtime handler registry: {mode → {playbook.md label → handler(ctx, label, value)}}
+#
+# To add a new text-injection item:
+#   1. Add "- [x] MY LABEL: text..." to playbook.md
+#   2. Add "MY LABEL" to _TEXT_LABELS in phase_config.py
+#   3. Add one entry here in the appropriate mode dict
+# ---------------------------------------------------------------------------
+RUNTIME_HANDLERS: dict[str, dict[str, callable]] = {
+    "passthrough": {
+        "THINKING INSTRUCTION": _inject_to_system,
+        "WORKING DIR INSTRUCTION": _inject_to_system,
+    },
+    "rewrite": {
+        # System prompt is rebuilt in rewrite mode; add handlers here if needed
+    },
+}
+
+
+def apply_runtime_handlers(ctx: RequestContext) -> None:
+    """Execute all runtime handlers for the current mode."""
+    from app.prompts.phase_config import get_runtime_value
+
+    mode = "passthrough" if ctx.is_passthrough else "rewrite"
+    handlers = RUNTIME_HANDLERS.get(mode, {})
+    for label, handler in handlers.items():
+        value = get_runtime_value(label)
+        if value:
+            handler(ctx, label, value)
+
+
+_PHASE_THINKING_BUDGETS = {
+    "planning": 8000,
+    "verification": 8000,
+    "normal": 4000,
+    "implementation": 2000,
+    "report": 4000,
+}
 
 
 def apply_thinking_config(ctx: RequestContext) -> None:
@@ -306,61 +355,25 @@ def apply_thinking_config(ctx: RequestContext) -> None:
     else:
         ctx.enable_thinking = ctx.settings.enable_thinking
         if ctx.enable_thinking:
-            THINKING_BUDGETS = {
-                "planning": 8000,
-                "verification": 8000,
-                "normal": 4000,
-                "implementation": 2000,
-                "report": 4000,
-            }
-            ctx.thinking_budget = THINKING_BUDGETS.get(ctx.phase, 4000)
+            ctx.thinking_budget = _PHASE_THINKING_BUDGETS.get(ctx.phase, 4000)
     logger.info(f"enable_thinking: {ctx.enable_thinking}, thinking_budget: {ctx.thinking_budget}, phase: {ctx.phase}")
 
 
 def apply_sampling_params(ctx: RequestContext) -> None:
-    """Apply temperature/top_p/top_k — passthrough uses client values, rewrite uses defaults."""
-    is_passthrough = ctx.settings.passthrough_system_prompt
-    if is_passthrough:
-        ctx.temperature = ctx.request.temperature
-        ctx.top_p = ctx.request.top_p
-    else:
-        ctx.temperature = ctx.request.temperature if ctx.request.temperature is not None else 0.6
-        ctx.top_p = ctx.request.top_p if ctx.request.top_p is not None else 0.95
-        ctx.top_k = 20
+    """Apply temperature/top_p/top_k from playbook.md SAMPLING config."""
+    from app.prompts.phase_config import get_sampling_params
 
-    logger.info(f"max_tokens from client: {ctx.max_tokens}, top_k: {ctx.top_k}")
+    sampling = get_sampling_params()
+    ctx.temperature = sampling.temperature
+    ctx.top_p = sampling.top_p
+    ctx.top_k = sampling.top_k
+
+    logger.info(f"max_tokens from client: {ctx.max_tokens}, sampling: temp={ctx.temperature}, top_p={ctx.top_p}, top_k={ctx.top_k}")
 
 
 # ---------------------------------------------------------------------------
 # Rewrite-mode only filters
 # ---------------------------------------------------------------------------
-
-def filter_suggestion_tools(ctx: RequestContext) -> None:
-    """Pre-scan messages to find suggestion-mode tool_use_ids for filtering."""
-    for msg in ctx.request.messages:
-        if isinstance(msg, dict):
-            msg_role = msg.get("role", "user")
-            msg_content = msg.get("content", "")
-        else:
-            msg_role = msg.role
-            msg_content = msg.content
-        if msg_role == "user" and isinstance(msg_content, list):
-            for block in msg_content:
-                block_dict = block if isinstance(block, dict) else (
-                    block.model_dump() if hasattr(block, "model_dump") else {}
-                )
-                if block_dict.get("type") == "tool_result":
-                    tc = block_dict.get("content", "")
-                    if isinstance(tc, list):
-                        tc = " ".join(
-                            item.get("text", "") for item in tc
-                            if isinstance(item, dict) and item.get("type") == "text"
-                        )
-                    if "No tools needed for suggestion" in str(tc):
-                        ctx.suggestion_tool_ids.add(block_dict.get("tool_use_id", ""))
-    if ctx.suggestion_tool_ids:
-        logger.info(f"Filtering {len(ctx.suggestion_tool_ids)} suggestion-mode tool results from conversation")
-
 
 def build_phase_prompt(ctx: RequestContext) -> None:
     """Build phase-specific system prompt (rewrite mode, non-haiku only)."""
@@ -409,6 +422,82 @@ def patch_task_instructions(ctx: RequestContext) -> None:
     )
 
 
+def expand_deferred_tools(ctx: RequestContext) -> None:
+    """Expand deferred tools from <available-deferred-tools> tags.
+
+    Claude Code v2.1.63+ sends most tools as deferred (name-only in
+    <available-deferred-tools> tags in user messages).  vLLM doesn't
+    support defer_loading, so we inject the full tool schemas from our
+    registry into ctx.request.tools before convert_tools runs.
+    """
+    from app.models.claude import ToolDefinition
+    from app.tools.tool_schemas import get_tool_schema
+
+    # Collect tool names already present in the tools array
+    existing: set[str] = set()
+    if ctx.request.tools:
+        for t in ctx.request.tools:
+            name = t.get("name", "") if isinstance(t, dict) else t.name
+            existing.add(name)
+
+    # Scan all messages for <available-deferred-tools> tags
+    deferred_names: list[str] = []
+    tag_re = re.compile(
+        r"<available-deferred-tools>(.*?)</available-deferred-tools>",
+        re.DOTALL,
+    )
+
+    for msg in ctx.request.messages:
+        content = msg.get("content", "") if isinstance(msg, dict) else msg.content
+        if isinstance(content, str):
+            texts = [content]
+        elif isinstance(content, list):
+            texts = []
+            for block in content:
+                if isinstance(block, dict) and block.get("type") == "text":
+                    texts.append(block.get("text", ""))
+                elif hasattr(block, "type") and block.type == "text":
+                    texts.append(block.text)
+        else:
+            continue
+
+        for text in texts:
+            for m in tag_re.finditer(text):
+                raw = m.group(1).strip()
+                for line in raw.splitlines():
+                    name = line.strip().rstrip(",").strip()
+                    if name and name not in existing:
+                        deferred_names.append(name)
+                        existing.add(name)
+
+    if not deferred_names:
+        return
+
+    # Inject tool definitions from schema registry
+    if ctx.request.tools is None:
+        ctx.request.tools = []
+
+    injected = []
+    missing = []
+    for name in deferred_names:
+        schema = get_tool_schema(name)
+        if schema:
+            ctx.request.tools.append(
+                ToolDefinition(
+                    name=name,
+                    description=schema["description"],
+                    input_schema=schema["input_schema"],
+                )
+            )
+            injected.append(name)
+        else:
+            missing.append(name)
+
+    logger.info(f"Deferred tools expanded: {len(injected)} injected ({injected})")
+    if missing:
+        logger.warning(f"Deferred tools missing from registry: {missing}")
+
+
 def detect_compaction(ctx: RequestContext) -> None:
     """Detect compaction requests from message content."""
     if ctx.openai_messages:
@@ -419,14 +508,3 @@ def detect_compaction(ctx: RequestContext) -> None:
             logger.info("Compaction request detected")
 
 
-def apply_haiku_limits(ctx: RequestContext) -> None:
-    """Limit max_tokens and remove tools for haiku/compaction requests."""
-    if ctx.is_haiku:
-        ctx.max_tokens = min(ctx.max_tokens, 500)
-        ctx.openai_tools = None
-        ctx.openai_tool_choice = None
-        logger.info(f"Haiku sub-task: max_tokens={ctx.max_tokens}")
-
-    if ctx.is_compaction:
-        ctx.openai_tools = None
-        ctx.openai_tool_choice = None

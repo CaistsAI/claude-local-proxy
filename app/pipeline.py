@@ -36,7 +36,6 @@ class RequestContext:
     phase: str = "normal"
     is_haiku: bool = False
     is_compaction: bool = False
-    suggestion_tool_ids: set = field(default_factory=set)
 
     # Output (built by filters)
     openai_messages: list = field(default_factory=list)
@@ -49,6 +48,10 @@ class RequestContext:
     enable_thinking: bool = False
     thinking_budget: int | None = None
     vllm_model: str = ""
+
+    @property
+    def is_passthrough(self) -> bool:
+        return self.settings.passthrough_system_prompt
 
     def build_openai_request(self) -> OpenAIChatRequest:
         """Build the final OpenAI request from accumulated state."""
@@ -67,6 +70,17 @@ class RequestContext:
             chat_template_kwargs={"enable_thinking": self.enable_thinking},
             thinking_budget=self.thinking_budget,
         )
+
+
+@dataclass
+class PipelineResult:
+    """Result of the request pipeline."""
+
+    openai_request: OpenAIChatRequest
+    phase: str
+    is_compaction: bool
+    is_haiku: bool
+    is_passthrough: bool
 
 
 @dataclass
@@ -90,6 +104,7 @@ class ResponseCheckContext:
     has_tool_calls: bool
     thinking_only: bool
     phase: str
+    output_tokens: int = 0
     is_compaction: bool = False
 
     # Set by filter if retry is needed
@@ -115,6 +130,7 @@ def _load_filters() -> None:
         return
 
     from app.filters.request import (
+        apply_runtime_handlers,
         apply_sampling_params,
         apply_thinking_config,
         build_phase_prompt,
@@ -123,6 +139,7 @@ def _load_filters() -> None:
         convert_tools,
         detect_compaction,
         detect_model_type,
+        expand_deferred_tools,
         extract_system_prompt,
         map_model,
         patch_task_instructions,
@@ -132,7 +149,6 @@ def _load_filters() -> None:
         block_proxy_kill,
         fix_tool_params,
         git_safety_check,
-        path_guard_check,
     )
     from app.filters.response import (
         thinking_only_retry,
@@ -147,10 +163,13 @@ def _load_filters() -> None:
             extract_system_prompt,
             cache_working_dir,
             detect_model_type,
+            apply_runtime_handlers,
             patch_task_instructions,
+            expand_deferred_tools,
             convert_messages,
             convert_tools,
             map_model,
+            detect_compaction,
             apply_thinking_config,
             apply_sampling_params,
         ],
@@ -159,7 +178,9 @@ def _load_filters() -> None:
             cache_working_dir,
             detect_model_type,
             build_phase_prompt,
+            apply_runtime_handlers,
             patch_task_instructions,
+            expand_deferred_tools,
             convert_messages,
             convert_tools,
             map_model,
@@ -172,21 +193,21 @@ def _load_filters() -> None:
     TOOL_FILTERS.update({
         "passthrough": [
             block_proxy_kill,
-            fix_cd_paths,
-            path_guard_check,
             git_safety_check,
         ],
         "rewrite": [
             fix_tool_params,
             block_proxy_kill,
             fix_cd_paths,
-            path_guard_check,
             git_safety_check,
         ],
     })
 
     RESPONSE_FILTERS.update({
-        "passthrough": [],
+        "passthrough": [
+            thinking_only_retry,
+            stall_detect,
+        ],
         "rewrite": [
             thinking_only_retry,
             completion_verify,
@@ -211,15 +232,21 @@ def get_mode() -> str:
     return "passthrough" if get_settings().passthrough_system_prompt else "rewrite"
 
 
-def run_request_pipeline(request: ClaudeMessagesRequest) -> OpenAIChatRequest:
-    """Run the request pipeline and return an OpenAI request."""
+def run_request_pipeline(request: ClaudeMessagesRequest) -> PipelineResult:
+    """Run the request pipeline and return a PipelineResult."""
     _load_filters()
     mode = get_mode()
     ctx = RequestContext(request=request, settings=get_settings())
     ctx.max_tokens = request.max_tokens
     for filter_fn in REQUEST_FILTERS[mode]:
         filter_fn(ctx)
-    return ctx.build_openai_request()
+    return PipelineResult(
+        openai_request=ctx.build_openai_request(),
+        phase=ctx.phase,
+        is_compaction=ctx.is_compaction,
+        is_haiku=ctx.is_haiku,
+        is_passthrough=ctx.is_passthrough,
+    )
 
 
 def run_tool_pipeline(ctx: ToolCallContext, mode: str) -> None:

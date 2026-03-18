@@ -31,7 +31,8 @@
   - TaskOutput is ONLY for Bash(run_in_background=true).
 - [x] TOOL REJECTION: If a tool call is rejected, retry with corrected parameters or ask user.
   - When instructed to save to a file, use Write tool. Do NOT just output the content as text.
-- [x] PROHIBITED TOOLS: NEVER call EnterPlanMode or ExitPlanMode. Use the phase workflow instead.
+- [x] EXCLUDED TOOLS: ツール定義から除外（LLMに見せない）
+  (currently none)
 - [x] RESPONSE STYLE: Be concise and direct.
   - Tags like <system-reminder> contain system information, not user content.
 - [x] PHASE TRANSITION: When your phase is complete, call AskUserQuestion to ask user about next steps. Do NOT proceed to a different phase without user instruction.
@@ -43,17 +44,44 @@
   - [x] branch -D
   - [x] checkout .
 - [x] THINKING RETRY: thinking出力のみの場合、thinkingを無効にしてリトライ
+- [x] STRIP THINK TAGS: レスポンスから<think>...</think>タグを除去
+- [x] THINKING INSTRUCTION: Use <think> ONLY for internal reasoning. You MUST output your actual response (text, tool calls, code) AFTER </think>. NEVER put your final answer inside <think> tags. If you have results, write them outside of <think>.
+- [x] WORKING DIR INSTRUCTION: You MUST work within the Primary working directory shown in this prompt. NEVER create files or directories outside it. Use RELATIVE paths from the working directory for all tool calls. Do NOT use absolute paths to other directories.
+- [x] SAMPLING: temperature=0.6, top_p=0.95, top_k=20, thinking_budget=2000
+- [x] CODE QUALITY:
+  - Read and understand existing code before modifying it. Do not propose changes to files you have not read.
+  - Keep solutions simple. Only implement what is required — do not add extra features, abstractions, or configurability beyond the task.
+  - Avoid premature abstraction. Three similar lines are better than an unnecessary helper function.
+  - Do not add error handling or validation for scenarios that cannot occur. Trust framework guarantees; validate only at system boundaries (user input, external APIs).
+  - Do not add comments, docstrings, or type annotations to code you did not change.
+  - Prefer editing existing files over creating new ones to prevent file bloat.
+  - When blocked, try a different approach instead of retrying the same action.
+- [x] SECURITY:
+  - Avoid introducing injection vulnerabilities (command injection, XSS, SQL injection).
+  - Use parameterized queries or ORM methods — never concatenate user input into queries.
+  - Do not commit secrets (.env, credentials, API keys) to files.
+  - If you notice insecure code while working, fix it immediately.
+- [x] FRONTEND-BACKEND CONSISTENCY:
+  - Frontend type definitions and field references MUST match actual backend API response shapes exactly.
+  - Do not hardcode data in frontend that should come from a backend API (e.g., categories, configuration).
+  - When implementing frontend after backend, read the backend router/service files to confirm response field names before writing frontend code.
+  - After context compression (compaction), re-read backend source files to verify field names — do not rely on memory.
+- [x] CAREFUL ACTIONS:
+  - Consider whether an action is reversible before executing it. For destructive or hard-to-undo operations, confirm with the user first.
+  - When encountering unexpected state (unfamiliar files, running processes, lock files), investigate before overwriting or deleting.
+  - Do not bypass safety checks as a shortcut. Identify root causes and fix underlying issues.
+- [x] EFFICIENCY:
+  - When multiple independent tool calls are needed, make them in parallel in a single response.
+  - Use Glob/Grep directly for simple searches. Use Task with subagents only for complex multi-step exploration.
+  - When referencing code locations, include file path and line number for clarity.
 
 # Phase: normal
 - name: 通常フェーズ
 - keywords: 通常フェーズ, normal phase
 - role: software engineering assistant
 - tools:
-  - [x] Write, path_guard
-  - [x] Edit, path_guard
-  - [x] Read
-  - [x] Bash
-  - [x] Glob
+  - [x] Write  - [x] Edit  - [x] Read
+  - [x] Bash  - [x] Glob
   - [x] Grep
 
 ---
@@ -77,9 +105,7 @@ When a tool call fails:
 - deliverable: 成果物: docs/development_plan.md
 - choices: 実装フェーズに進む, 計画を修正する
 - tools:
-  - [x] Write, path_guard
-  - [x] Edit, path_guard
-  - [x] Read
+  - [x] Write  - [x] Edit  - [x] Read
   - [ ] Bash
   - [x] Glob
   - [x] Grep
@@ -143,11 +169,8 @@ Then call AskUserQuestion with EXACTLY these option labels (do NOT paraphrase):
 - choices: 検証フェーズに進む, まだ修正が必要
 - completion_triggers: 実装フェーズ完了, Implementation Phase Complete
 - tools:
-  - [x] Write, path_guard
-  - [x] Edit, path_guard
-  - [x] Read
-  - [x] Bash
-  - [x] Glob
+  - [x] Write  - [x] Edit  - [x] Read
+  - [x] Bash  - [x] Glob
   - [x] Grep
 
 ---
@@ -279,7 +302,12 @@ You must NEVER output a completion report while the development plan has unfinis
 ⚠️ If ANY file is missing or ANY syntax check failed, go back and fix it FIRST.
 ⚠️ Do NOT call AskUserQuestion until ALL files are created and verified.
 
-When ALL planned items are complete, report 「実装フェーズ完了」with 成果物: [list of created files].
+### SELF-REVIEW (before declaring completion)
+After all files are created and syntax-checked, re-read every source file and verify cross-file consistency:
+- Field names, data types, sign conventions, enum values, API contracts
+- Fix any inconsistencies found before declaring completion.
+
+When ALL planned items are complete and self-review passes, report 「実装フェーズ完了」with 成果物: [list of created files].
 Then call AskUserQuestion with EXACTLY these option labels (do NOT paraphrase):
 1. "検証フェーズに進む / Go to verification phase"
 2. "まだ修正が必要 / Still needs fixes"
@@ -294,11 +322,8 @@ Then call AskUserQuestion with EXACTLY these option labels (do NOT paraphrase):
 - deliverable: 結果: [PASS/FAIL summary for each test]
 - choices: ドキュメントフェーズに進む, まだ修正が必要
 - tools:
-  - [x] Write, path_guard
-  - [x] Edit, path_guard
-  - [x] Read
-  - [x] Bash
-  - [x] Glob
+  - [x] Write  - [x] Edit  - [x] Read
+  - [x] Bash  - [x] Glob
   - [x] Grep
 
 ---
@@ -416,6 +441,13 @@ Review ONE file at a time: Read → check all items → fix if needed → next f
    - Are required fields marked as non-nullable/required?
    - Do field types match their usage? (string vs int, date vs datetime)
 
+6. **Module/import consistency** — For each source file:
+   - List all functions, classes, or variables it exports/exposes
+   - Find all other files that call or reference them
+   - Verify each caller has the required import/include/require statement
+   - Verify the module loading method matches the language (e.g., ES module needs `type="module"` in HTML, Python needs `import`, etc.)
+   - If a file exports but no caller imports → check if it should be imported somewhere
+
 Fix ALL issues found before proceeding to Step 4.
 
 **Step 4: On Error**
@@ -459,11 +491,8 @@ Then call AskUserQuestion with EXACTLY these option labels (do NOT paraphrase):
 - deliverable: 成果物: [created document paths]
 - choices: 通常フェーズに戻る, ドキュメントを修正する
 - tools:
-  - [x] Write, path_guard
-  - [x] Edit, path_guard
-  - [x] Read
-  - [x] Bash
-  - [x] Glob
+  - [x] Write  - [x] Edit  - [x] Read
+  - [x] Bash  - [x] Glob
   - [x] Grep
 
 ---

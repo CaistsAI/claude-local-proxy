@@ -54,8 +54,11 @@ def generate_message_id() -> str:
     return f"msg_{uuid.uuid4().hex[:24]}"
 
 
-def convert_claude_to_openai(request: ClaudeMessagesRequest) -> OpenAIChatRequest:
-    """Convert Claude messages request to OpenAI chat request via pipeline."""
+def convert_claude_to_openai(request: ClaudeMessagesRequest):
+    """Convert Claude messages request to OpenAI chat request via pipeline.
+
+    Returns a PipelineResult (from app.pipeline).
+    """
     from app.pipeline import run_request_pipeline
     return run_request_pipeline(request)
 

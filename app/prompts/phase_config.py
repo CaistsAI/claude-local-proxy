@@ -1,7 +1,7 @@
 """
-Phase configuration loader — reads all config from a single checks.md file.
+Phase configuration loader — reads all config from a single playbook.md file.
 
-File format (app/prompts/phases/checks.md):
+File format (app/prompts/phases/playbook.md):
   # Common              → common prompt rules (checkbox format) + runtime checks
   # Phase: {id}         → phase definition (metadata → --- → prompt body)
   # Verification: {id}  → completion verification prompt
@@ -17,7 +17,7 @@ from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
-CHECKS_MD_PATH = Path(__file__).parent / "phases" / "checks.md"
+CHECKS_MD_PATH = Path(__file__).parent / "phases" / "playbook.md"
 
 
 # ---------------------------------------------------------------------------
@@ -25,17 +25,28 @@ CHECKS_MD_PATH = Path(__file__).parent / "phases" / "checks.md"
 # ---------------------------------------------------------------------------
 
 @dataclass
+class SamplingConfig:
+    temperature: float = 0.6
+    top_p: float = 0.95
+    top_k: int = 20
+    thinking_budget: int = 2000
+
+
+@dataclass
 class CommonConfig:
     prompt_rules: list[str]         # checked rules text (for system prompt)
     git_safety_patterns: list[str]  # GIT SAFETY enabled patterns (runtime check)
     thinking_retry_enabled: bool    # THINKING RETRY enabled/disabled
+    strip_think_tags: bool = False  # STRIP THINK TAGS: remove <think>...</think> from response
+    excluded_tools: list[str] = field(default_factory=list)  # tools to remove from definitions
+    sampling: SamplingConfig = field(default_factory=SamplingConfig)  # SAMPLING params
+    runtime_values: dict[str, str] = field(default_factory=dict)  # generic text values keyed by label
 
 
 @dataclass
 class PhaseToolConfig:
     name: str
     enabled: bool
-    path_guard: bool
 
 
 @dataclass
@@ -99,7 +110,12 @@ def _parse_csv(value: str) -> list[str]:
 # ---------------------------------------------------------------------------
 
 # Special labels that are NOT included in prompt text — they drive runtime checks
-_RUNTIME_ONLY_LABELS = {"GIT SAFETY", "THINKING RETRY"}
+_RUNTIME_ONLY_LABELS = {"GIT SAFETY", "THINKING RETRY", "EXCLUDED TOOLS", "STRIP THINK TAGS", "SAMPLING", "THINKING INSTRUCTION", "WORKING DIR INSTRUCTION"}
+
+# Labels that store their text content generically in runtime_values dict.
+# Adding a new text-injection item to playbook.md only requires adding the label here
+# and one entry in RUNTIME_HANDLERS (app/filters/request.py).
+_TEXT_LABELS = {"THINKING INSTRUCTION", "WORKING DIR INSTRUCTION"}
 
 
 def _parse_common_section(body: str) -> CommonConfig:
@@ -113,7 +129,11 @@ def _parse_common_section(body: str) -> CommonConfig:
     """
     prompt_rules: list[str] = []
     git_safety_patterns: list[str] = []
+    excluded_tools: list[str] = []
     thinking_retry_enabled = False
+    strip_think_tags = False
+    sampling = SamplingConfig()
+    runtime_values: dict[str, str] = {}
 
     lines = body.split("\n")
     i = 0
@@ -150,8 +170,38 @@ def _parse_common_section(body: str) -> CommonConfig:
                     cm = re.match(r'^\s+- \[([ xX])\]\s+(.+)$', child)
                     if cm and cm.group(1).lower() == 'x':
                         git_safety_patterns.append(cm.group(2).strip())
+            elif label == "EXCLUDED TOOLS":
+                # Parse child checkboxes as tool names to exclude
+                for child in children:
+                    cm = re.match(r'^\s+- \[([ xX])\]\s+(.+)$', child)
+                    if cm and cm.group(1).lower() == 'x':
+                        excluded_tools.append(cm.group(2).strip())
             elif label == "THINKING RETRY":
                 thinking_retry_enabled = True
+            elif label == "STRIP THINK TAGS":
+                strip_think_tags = True
+            elif label in _TEXT_LABELS:
+                value = label_match.group(2) if label_match else ""
+                if children:
+                    value += "\n" + "\n".join(c.strip() for c in children)
+                runtime_values[label] = value
+            elif label == "SAMPLING":
+                # Parse "temperature=0.6, top_p=0.95, top_k=20"
+                value_text = label_match.group(2) if label_match else ""
+                for pair in value_text.split(","):
+                    pair = pair.strip()
+                    if "=" not in pair:
+                        continue
+                    k, v = pair.split("=", 1)
+                    k, v = k.strip(), v.strip()
+                    if k == "temperature":
+                        sampling.temperature = float(v)
+                    elif k == "top_p":
+                        sampling.top_p = float(v)
+                    elif k == "top_k":
+                        sampling.top_k = int(v)
+                    elif k == "thinking_budget":
+                        sampling.thinking_budget = int(v)
             else:
                 # Regular rule — include in prompt
                 rule_text = rest
@@ -165,6 +215,10 @@ def _parse_common_section(body: str) -> CommonConfig:
         prompt_rules=prompt_rules,
         git_safety_patterns=git_safety_patterns,
         thinking_retry_enabled=thinking_retry_enabled,
+        strip_think_tags=strip_think_tags,
+        excluded_tools=excluded_tools,
+        sampling=sampling,
+        runtime_values=runtime_values,
     )
 
 
@@ -185,8 +239,7 @@ def _parse_phase_tools(lines: list[str]) -> list[PhaseToolConfig]:
         enabled = m.group(1).lower() == 'x'
         parts = [p.strip() for p in m.group(2).split(",")]
         name = parts[0]
-        path_guard = "path_guard" in parts[1:] if len(parts) > 1 else False
-        tools.append(PhaseToolConfig(name=name, enabled=enabled, path_guard=path_guard))
+        tools.append(PhaseToolConfig(name=name, enabled=enabled))
     return tools
 
 
@@ -257,7 +310,7 @@ def _parse_phase_section(phase_id: str, body: str) -> PhaseDefinition:
 # ---------------------------------------------------------------------------
 
 def parse_config_md(text: str) -> UnifiedConfig:
-    """Parse the unified checks.md into UnifiedConfig."""
+    """Parse the unified playbook.md into UnifiedConfig."""
     config = UnifiedConfig(
         common=CommonConfig(prompt_rules=[], git_safety_patterns=[], thinking_retry_enabled=False),
     )
@@ -312,7 +365,7 @@ def parse_config_md(text: str) -> UnifiedConfig:
 
 @lru_cache(maxsize=1)
 def _get_config() -> UnifiedConfig:
-    """Load and cache the unified configuration from checks.md."""
+    """Load and cache the unified configuration from playbook.md."""
     md_path = CHECKS_MD_PATH
     if not md_path.exists():
         logger.error(f"Config not found: {md_path}")
@@ -353,23 +406,7 @@ def get_tool_checks_for(tool_name: str, phase: str = "normal") -> list[tuple[Too
     config = _get_config()
     results = []
 
-    # 1. Per-phase path_guard
-    phase_def = config.phases.get(phase)
-    if phase_def:
-        for tc in phase_def.tools:
-            if tc.name == tool_name and tc.path_guard:
-                check_def = ToolCheckDefinition(
-                    id=f"path_guard_{phase}",
-                    plugin_name="path_guard",
-                    tools=[tool_name],
-                    params={},
-                    description=f"Path guard for {tool_name} in {phase} phase",
-                )
-                cls = get_plugin_class("path_guard")
-                if cls:
-                    results.append((check_def, cls({})))
-
-    # 2. Global git_safety
+    # Global git_safety
     if tool_name == "Bash" and config.common.git_safety_patterns:
         params = {"blocked_patterns": ", ".join(config.common.git_safety_patterns)}
         check_def = ToolCheckDefinition(
@@ -429,6 +466,30 @@ def get_response_checks(phase: str) -> list[tuple[ResponseCheckDefinition, any]]
 # Public API
 # ---------------------------------------------------------------------------
 
+def get_excluded_tools() -> set[str]:
+    """Get set of tool names to exclude from tool definitions (rewrite mode)."""
+    config = _get_config()
+    return set(config.common.excluded_tools)
+
+
+def get_runtime_value(label: str) -> str:
+    """Get a runtime text value by playbook.md label (empty string if not set)."""
+    config = _get_config()
+    return config.common.runtime_values.get(label, "")
+
+
+def get_sampling_params() -> SamplingConfig:
+    """Get sampling parameters from playbook.md SAMPLING config."""
+    config = _get_config()
+    return config.common.sampling
+
+
+def get_strip_think_tags() -> bool:
+    """Whether to strip <think>...</think> tags from response content."""
+    config = _get_config()
+    return config.common.strip_think_tags
+
+
 def get_critical_prefix() -> str:
     """Get the critical prefix (common rules) to place at the beginning of system prompt."""
     config = _get_config()
@@ -454,15 +515,26 @@ def get_phase_name(phase: str) -> str:
 
 
 def detect_phase_switch(text: str) -> str | None:
-    """Detect phase switch keyword in text. Returns phase id if found, None otherwise."""
+    """Detect phase switch keyword in text.
+
+    When multiple phase keywords appear in the same text, the one with the
+    latest position wins.  e.g. "計画フェーズ完了…実装フェーズに進む" →
+    "実装フェーズ" appears later → returns implementation.
+    """
     config = _get_config()
     text_lower = text.lower()
 
+    best_phase: str | None = None
+    best_pos: int = -1
+
     for phase_id, phase_def in config.phases.items():
         for kw in phase_def.keywords:
-            if kw.lower() in text_lower:
-                return phase_id
-    return None
+            pos = text_lower.rfind(kw.lower())
+            if pos != -1 and pos > best_pos:
+                best_pos = pos
+                best_phase = phase_id
+
+    return best_phase
 
 
 def detect_phase_from_messages(messages: list) -> str:

@@ -1,5 +1,7 @@
 """Configuration management for Claude Proxy."""
 import logging
+from logging.handlers import RotatingFileHandler
+from pathlib import Path
 from functools import lru_cache
 
 from pydantic_settings import BaseSettings
@@ -21,7 +23,7 @@ class Settings(BaseSettings):
     connect_timeout: float = 10.0
 
     # Logging
-    log_level: str = "debug"
+    log_level: str = "info"
 
     # thinking_threshold_chars: removed - thinking is now always enabled except for haiku requests
 
@@ -60,8 +62,26 @@ def get_settings() -> Settings:
 def setup_logging(level: str = "info") -> None:
     """Configure logging for the application."""
     log_level = getattr(logging, level.upper(), logging.INFO)
+    fmt = "%(asctime)s - %(name)s - %(levelname)s - %(message)s"
+    datefmt = "%Y-%m-%d %H:%M:%S"
+    formatter = logging.Formatter(fmt, datefmt=datefmt)
+
+    # stdout handler
     logging.basicConfig(
         level=log_level,
-        format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
-        datefmt="%Y-%m-%d %H:%M:%S",
+        format=fmt,
+        datefmt=datefmt,
     )
+
+    # File handler (logs/proxy.log, 10MB x 5 generations)
+    log_dir = Path("logs")
+    log_dir.mkdir(exist_ok=True)
+    file_handler = RotatingFileHandler(
+        log_dir / "proxy.log",
+        maxBytes=10 * 1024 * 1024,
+        backupCount=5,
+        encoding="utf-8",
+    )
+    file_handler.setLevel(log_level)
+    file_handler.setFormatter(formatter)
+    logging.getLogger().addHandler(file_handler)

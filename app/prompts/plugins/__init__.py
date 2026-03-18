@@ -2,7 +2,7 @@
 Plugin system for proxy-level checks.
 
 Two hook types:
-- ToolCheckPlugin: safety checks before tool call execution (e.g. path guard, git safety)
+- ToolCheckPlugin: safety checks before tool call execution (e.g. git safety)
 - ResponseCheckPlugin: retry decisions after response completion (e.g. completion verify, thinking-only)
 """
 
@@ -28,6 +28,7 @@ class ResponseContext:
     has_tool_calls: bool
     thinking_only: bool
     phase: str
+    output_tokens: int = 0
 
 
 @dataclass
@@ -90,7 +91,6 @@ def _ensure_plugins_loaded() -> None:
     if _REGISTRY:
         return
     from app.prompts.plugins import (  # noqa: F401
-        path_guard,
         git_safety,
         completion_verifier,
         thinking_only_handler,

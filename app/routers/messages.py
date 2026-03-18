@@ -3,6 +3,7 @@ import json
 import logging
 import re
 import time
+from datetime import datetime, timezone
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request
@@ -35,6 +36,7 @@ from app.services.converter import (
 from app.config import get_settings
 from app.models.openai import OpenAIMessage
 from app.pipeline import (
+    PipelineResult,
     ResponseCheckContext,
     ToolCallContext,
     get_mode,
@@ -57,6 +59,14 @@ def _emit_tool_call_events(tool_name, tool_id, params, current_block_index):
     )))
     events.append(("content_block_stop", build_content_block_stop_event(index=current_block_index)))
     return events
+
+
+def _parse_tool_args(arguments: str) -> dict:
+    """Parse tool call arguments JSON, returning empty dict on failure."""
+    try:
+        return json.loads(arguments) if arguments else {}
+    except json.JSONDecodeError:
+        return {}
 
 
 async def _stream_retry(client, request, start_block_index, label, plugin=None, phase: str = "normal"):
@@ -118,10 +128,7 @@ async def _stream_retry(client, request, start_block_index, label, plugin=None, 
         tc_data = retry_tool_calls[tc_idx]
         tool_name = tc_data["name"]
         tool_id = tc_data["id"]
-        try:
-            params = json.loads(tc_data["arguments"]) if tc_data["arguments"] else {}
-        except json.JSONDecodeError:
-            params = {}
+        params = _parse_tool_args(tc_data["arguments"])
 
         tc_ctx = ToolCallContext(
             tool_name=tool_name,
@@ -190,12 +197,48 @@ async def create_message(request: Request):
     """Create a message (Claude API compatible)."""
     try:
         body = await request.json()
+
+        # Dump raw tools for deferred-loading investigation
+        raw_tools = body.get("tools", [])
+        if raw_tools:
+            tool_summary = []
+            for t in raw_tools:
+                name = t.get("name", "?")
+                has_desc = "description" in t
+                has_schema = "input_schema" in t
+                defer = t.get("defer_loading", None)
+                ttype = t.get("type", "custom")
+                tool_summary.append(f"{name}(type={ttype}, desc={has_desc}, schema={has_schema}, defer={defer})")
+            logger.info(f"Raw tools ({len(raw_tools)}): {tool_summary}")
+
         claude_request = ClaudeMessagesRequest(**body)
 
         logger.info(f"Received request for model: {claude_request.model}")
+        logger.info(f"SESSION_REQUEST model={claude_request.model} timestamp={datetime.now(timezone.utc).isoformat()}")
 
         # Suggestion/haiku requests: return empty response immediately
         if "haiku" in claude_request.model.lower():
+            # Log system prompt and messages for analysis
+            sys_text = ""
+            if claude_request.system:
+                if isinstance(claude_request.system, str):
+                    sys_text = claude_request.system
+                elif isinstance(claude_request.system, list):
+                    sys_text = " ".join(item.get("text", "") for item in claude_request.system if isinstance(item, dict))
+            # Log first message content for session detection analysis
+            msg_preview = ""
+            if claude_request.messages:
+                first_msg = claude_request.messages[0]
+                if isinstance(first_msg, dict):
+                    content = first_msg.get("content", "")
+                else:
+                    content = getattr(first_msg, "content", "")
+                if isinstance(content, str):
+                    msg_preview = content[:300]
+                elif isinstance(content, list):
+                    msg_preview = str(content)[:300]
+            tool_names = [t.name if hasattr(t, 'name') else t.get('name', '') for t in (claude_request.tools or [])]
+            logger.info(f"Haiku request: system={len(sys_text)} chars, messages={len(claude_request.messages)}, tools={len(tool_names)}: {tool_names}, sys_preview={sys_text[:300]}, msg_preview={msg_preview}")
             logger.info("Haiku/suggestion request: returning empty response")
             if claude_request.stream:
                 return EventSourceResponse(
@@ -213,17 +256,17 @@ async def create_message(request: Request):
                     "usage": {"input_tokens": 0, "output_tokens": 0},
                 })
 
-        openai_request = convert_claude_to_openai(claude_request)
+        pipeline_result = convert_claude_to_openai(claude_request)
 
         client = get_vllm_client()
 
         if claude_request.stream:
             return EventSourceResponse(
-                stream_response(claude_request, openai_request, client),
+                stream_response(claude_request, pipeline_result, client),
                 media_type="text/event-stream",
             )
         else:
-            return await non_streaming_response(claude_request, openai_request, client)
+            return await non_streaming_response(claude_request, pipeline_result.openai_request, client)
 
     except Exception as e:
         logger.error(f"Error processing request: {e}", exc_info=True)
@@ -250,11 +293,16 @@ async def non_streaming_response(
 
 async def stream_response(
     claude_request: ClaudeMessagesRequest,
-    openai_request,
+    pipeline_result: PipelineResult,
     client,
 ):
     """Stream response in Claude SSE format."""
     import uuid
+
+    openai_request = pipeline_result.openai_request
+    current_phase = pipeline_result.phase
+    is_compaction = pipeline_result.is_compaction
+    is_passthrough = pipeline_result.is_passthrough
 
     message_id = generate_message_id()
     input_tokens = 0
@@ -276,33 +324,16 @@ async def stream_response(
     finish_reason = None
 
     mode = get_mode()
-    is_passthrough = mode == "passthrough"
-    is_haiku = "haiku" in claude_request.model.lower()
     settings = get_settings()
 
-    # Phase detection (rewrite mode only)
-    current_phase = "normal"
-    if not is_passthrough:
-        from app.prompts.phase_config import detect_phase_from_messages
-        current_phase = detect_phase_from_messages(claude_request.messages)
+    thinking_enabled = settings.enable_thinking and not pipeline_result.is_haiku and not is_compaction
 
-    # Compaction detection (rewrite mode only)
-    is_compaction = False
-    if not is_passthrough and claude_request.messages:
-        last_msg = claude_request.messages[-1]
-        last_content = last_msg.get("content", "") if isinstance(last_msg, dict) else getattr(last_msg, "content", "")
-        if isinstance(last_content, list):
-            for block in last_content:
-                b = block if isinstance(block, dict) else (block.model_dump() if hasattr(block, "model_dump") else {})
-                if b.get("type") == "text" and "Your task is to create a detailed summary" in b.get("text", ""):
-                    is_compaction = True
-                    break
-        elif isinstance(last_content, str) and "Your task is to create a detailed summary" in last_content:
-            is_compaction = True
-    if is_compaction:
-        logger.info("Compaction request detected in stream_response")
-
-    thinking_enabled = settings.enable_thinking and not is_haiku and not is_compaction
+    # Strip <think> tags from content when configured (rewrite mode, thinking disabled)
+    strip_think = False
+    if not is_passthrough and not thinking_enabled:
+        from app.prompts.phase_config import get_strip_think_tags
+        strip_think = get_strip_think_tags()
+    think_strip_buf = ""  # buffer for cross-chunk tag detection
 
     try:
         # 1. message_start — count input tokens via vLLM tokenize endpoint
@@ -410,13 +441,49 @@ async def stream_response(
                             yield {"event": "content_block_delta", "data": json.dumps(event_data)}
                     else:
                         # Thinking disabled — stream all content as text directly
-                        full_text += content
-                        if not text_block_started:
-                            event_data = build_content_block_start_event(index=current_block_index)
-                            yield {"event": "content_block_start", "data": json.dumps(event_data)}
-                            text_block_started = True
-                        event_data = build_content_block_delta_event(content, index=current_block_index)
-                        yield {"event": "content_block_delta", "data": json.dumps(event_data)}
+                        if strip_think:
+                            think_strip_buf += content
+                            # Wait for complete <think>...</think> or confirm no tag
+                            while True:
+                                if "<think>" in think_strip_buf:
+                                    before, _, after = think_strip_buf.partition("<think>")
+                                    # Emit text before <think>
+                                    if before:
+                                        full_text += before
+                                        if not text_block_started:
+                                            event_data = build_content_block_start_event(index=current_block_index)
+                                            yield {"event": "content_block_start", "data": json.dumps(event_data)}
+                                            text_block_started = True
+                                        event_data = build_content_block_delta_event(before, index=current_block_index)
+                                        yield {"event": "content_block_delta", "data": json.dumps(event_data)}
+                                    if "</think>" in after:
+                                        _, _, think_strip_buf = after.partition("</think>")
+                                        continue  # check for more tags
+                                    else:
+                                        think_strip_buf = "<think>" + after  # incomplete, keep buffering
+                                        break
+                                elif think_strip_buf.endswith("<") or think_strip_buf.endswith("<t") or think_strip_buf.endswith("<th") or think_strip_buf.endswith("<thi") or think_strip_buf.endswith("<thin") or think_strip_buf.endswith("<think"):
+                                    break  # partial tag, keep buffering
+                                else:
+                                    # No tag — emit all
+                                    if think_strip_buf:
+                                        full_text += think_strip_buf
+                                        if not text_block_started:
+                                            event_data = build_content_block_start_event(index=current_block_index)
+                                            yield {"event": "content_block_start", "data": json.dumps(event_data)}
+                                            text_block_started = True
+                                        event_data = build_content_block_delta_event(think_strip_buf, index=current_block_index)
+                                        yield {"event": "content_block_delta", "data": json.dumps(event_data)}
+                                        think_strip_buf = ""
+                                    break
+                        else:
+                            full_text += content
+                            if not text_block_started:
+                                event_data = build_content_block_start_event(index=current_block_index)
+                                yield {"event": "content_block_start", "data": json.dumps(event_data)}
+                                text_block_started = True
+                            event_data = build_content_block_delta_event(content, index=current_block_index)
+                            yield {"event": "content_block_delta", "data": json.dumps(event_data)}
 
                 # Handle OpenAI native tool_calls
                 tool_calls_delta = delta.get("tool_calls", [])
@@ -465,10 +532,7 @@ async def stream_response(
             tc_data = tool_calls[tc_index]
             tool_name = tc_data["name"]
             tool_id = tc_data["id"]
-            try:
-                params = json.loads(tc_data["arguments"]) if tc_data["arguments"] else {}
-            except json.JSONDecodeError:
-                params = {}
+            params = _parse_tool_args(tc_data["arguments"])
 
             tc_ctx = ToolCallContext(
                 tool_name=tool_name,
@@ -505,6 +569,7 @@ async def stream_response(
                 and not (full_text or streamed_tools or tool_calls)
             ),
             phase=current_phase,
+            output_tokens=output_tokens,
             is_compaction=is_compaction,
         )
         run_response_checks(resp_ctx, mode)
@@ -581,9 +646,9 @@ async def stream_response(
             yield {"event": "content_block_stop", "data": json.dumps(event_data)}
             current_block_index += 1
 
-        # Determine stop reason
+        # Determine stop reason (only count tools that were actually emitted, not blocked)
         stop_reason = "end_turn"
-        if finish_reason == "tool_calls" or tool_calls or streamed_tools:
+        if streamed_tools:
             stop_reason = "tool_use"
         elif finish_reason == "length":
             stop_reason = "max_tokens"
@@ -602,6 +667,7 @@ async def stream_response(
         total_time = time.time() - start_time
         tokens_per_sec = output_tokens / total_time if total_time > 0 else 0
         logger.info(f"Stream complete: input={input_tokens} (reported={reported_input_tokens}) output={output_tokens} tokens in {total_time:.2f}s ({tokens_per_sec:.1f} tok/s)")
+        logger.info(f"SESSION_COMPLETE elapsed={total_time:.2f}s timestamp={datetime.now(timezone.utc).isoformat()}")
 
     except Exception as e:
         logger.error(f"Streaming error: {e}", exc_info=True)

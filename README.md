@@ -2,15 +2,7 @@
 
 A proxy server that enables [Claude Code](https://docs.anthropic.com/en/docs/claude-code) to work with local LLMs via [vLLM](https://github.com/vllm-project/vllm), without requiring the Anthropic API.
 
-## Motivation
-
-Claude Code is a powerful coding assistant, but it only communicates via the Claude API (Anthropic's proprietary format). This proxy translates between the Claude API and the OpenAI-compatible API provided by vLLM, allowing Claude Code to run entirely on local hardware.
-
-This is especially useful when:
-
-- Security policies prevent sending source code to cloud APIs
-- You want to experiment with local LLMs as Claude Code backends
-- You have an NVIDIA DGX Spark or similar GPU server available
+[日本語](README-JP.md)
 
 ## Architecture
 
@@ -20,103 +12,167 @@ Claude Code CLI ──[Claude API]──> claude-local-proxy ──[OpenAI API]�
                                     port:8082                          port:8000
 ```
 
+The proxy translates between the Claude API and the OpenAI-compatible API provided by vLLM, allowing Claude Code to run entirely on local hardware.
+
 ## Key Features
 
-- **Claude API to OpenAI API translation** - Bidirectional conversion of requests and responses
-- **Text-based tool calling** - Converts Claude's tool definitions into text-based instructions for better compatibility with local LLMs
-- **Streaming support** - Two-phase streaming: real-time thinking output + buffered text with tool call parsing
-- **Thinking (extended thinking)** - Translates `<think>` tags to Claude API's ThinkingContent blocks
-- **Tool parameter auto-correction** - Fixes common parameter name mistakes from smaller models (e.g., `cmd` → `command`, `path` → `file_path`)
-- **Prompt injection sanitization** - Escapes tool call patterns in user input to prevent misparse
-- **Prefix caching optimization** - Works with vLLM's `--enable-prefix-caching` for dramatically faster TTFT
+- **Claude ↔ OpenAI API translation** — Bidirectional conversion of messages, tool definitions, streaming events
+- **Two operating modes** — Rewrite mode (phase-managed prompts) and Passthrough mode (Claude Code's original prompt)
+- **Phase management (Rewrite)** — Planning → Implementation → Verification with phase-specific prompts and thinking budgets
+- **Thinking (extended thinking)** — `reasoning_content` / `<think>` tag handling, phase-based budget control (planning: 8K, implementation: 2K, verification: 8K)
+- **Thinking-only retry** — Detects empty output (thinking block only) and auto-retries with thinking disabled
+- **Stall detection** — Detects text-only output without tool calls and triggers retry
+- **Token inflation** — Reports inflated token counts to trigger Claude Code's compaction at appropriate timing
+- **Deferred tool expansion** — Injects full tool schemas for Claude Code v2.1.63+ deferred tool loading
+- **Tool safety** — Proxy self-kill prevention, git safety checks, `cd` command blocking, parameter auto-correction
+- **Completion verification (Rewrite)** — Validates phase completion claims before allowing transition
+- **Sampling control** — Injects model-optimal sampling parameters (temperature, top_p, top_k)
+- **Prefix caching** — Works with vLLM's `--enable-prefix-caching` for fast TTFT (0.5–1.4s)
 
 ## Prerequisites
 
 - Python 3.10+
 - Docker with NVIDIA GPU support
-- NVIDIA GPU with sufficient memory (tested on DGX Spark with 128GB)
-- [Hugging Face](https://huggingface.co/) account and access token
+- NVIDIA GPU with sufficient memory (tested on DGX Spark with 128GB unified memory)
+- [Hugging Face](https://huggingface.co/) account and access token (for gated models)
+- [Claude Code CLI](https://docs.anthropic.com/en/docs/claude-code) installed
 
-## Installation
+## Quick Start
 
-### 1. Start the vLLM backend
+### 1. Clone and configure
 
-Set your Hugging Face token:
+```bash
+git clone https://github.com/CaistsAI/claude-local-proxy.git
+cd claude-local-proxy
+```
+
+Copy the model-specific env file (Qwen3.5-27B-FP8 recommended):
+
+```bash
+cp envs/qwen3.5-27b-fp8.env .env
+```
+
+Or create `.env` from the template and edit:
+
+```bash
+cp .env.example .env
+# Edit .env — set DEFAULT_VLLM_MODEL, VLLM_IMAGE, VLLM_EXTRA_ARGS etc.
+```
+
+### 2. Start the vLLM backend
+
+Set your Hugging Face token (required for gated models):
 
 ```bash
 export HF_TOKEN=your_huggingface_token
 ```
 
-Start the vLLM container with the included docker-compose:
+Start the vLLM container:
 
 ```bash
-docker compose up -d
+docker compose up -d vllm
 ```
 
-This will pull and run `nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-FP8` on vLLM. The initial model download may take some time. Check the logs:
+The initial model download may take some time. Wait for startup to complete:
 
 ```bash
 docker logs -f vllm-llm
+# Wait for "Application startup complete"
 ```
 
-Wait until you see `Application startup complete`, then verify:
+Verify the backend is running:
 
 ```bash
 curl http://localhost:8000/health
 ```
 
-### 2. Set up the proxy
+### 3. Set up the proxy
 
 ```bash
-# Create virtual environment
 python -m venv .venv
 source .venv/bin/activate
-
-# Install dependencies
 pip install -r requirements.txt
-
-# Configure environment
-cp .env.example .env
-# Edit .env as needed (see Configuration section)
 ```
 
-### 3. Start the proxy
+### 4. Start the proxy
 
 ```bash
 python run.py
 ```
 
-The proxy will start on `http://localhost:8082` by default.
+The proxy starts on `http://localhost:8082`.
 
-## Usage
+### 5. Run Claude Code
 
-Set the `ANTHROPIC_BASE_URL` environment variable to point Claude Code to the proxy:
+Use the included wrapper script:
+
+```bash
+scripts/claude-local.sh
+```
+
+Or set the environment variables manually:
 
 ```bash
 export ANTHROPIC_BASE_URL=http://localhost:8082
-```
-
-Then start Claude Code as usual:
-
-```bash
+export CLAUDE_CODE_DISABLE_1M_CONTEXT=true
 claude
 ```
 
-Claude Code will send requests to the proxy, which translates them and forwards to the local vLLM backend.
-
 ## Configuration
 
-Copy `.env.example` to `.env` and adjust as needed:
+### Proxy settings (`.env`)
 
 | Variable | Default | Description |
 |---|---|---|
 | `HOST` | `0.0.0.0` | Proxy listen address |
 | `PORT` | `8082` | Proxy listen port |
 | `OPENAI_BASE_URL` | `http://localhost:8000/v1` | vLLM backend URL |
-| `DEFAULT_VLLM_MODEL` | `meta-llama/Meta-Llama-3.1-70B-Instruct` | Default model name on vLLM |
-| `REQUEST_TIMEOUT` | `300.0` | Request timeout in seconds |
+| `DEFAULT_VLLM_MODEL` | — | Model name on vLLM (e.g. `Qwen/Qwen3.5-27B-FP8`) |
+| `REQUEST_TIMEOUT` | `300.0` | Request timeout in seconds (use 600+ with thinking enabled) |
 | `CONNECT_TIMEOUT` | `10.0` | Connection timeout in seconds |
 | `LOG_LEVEL` | `info` | Logging level |
+| `PASSTHROUGH_SYSTEM_PROMPT` | `false` | `true`: keep Claude Code's prompt, `false`: replace with phase prompts |
+| `ENABLE_THINKING` | `false` | Enable extended thinking (requires model support) |
+| `TOKEN_INFLATION` | `4` | Token count multiplier for compaction control |
+
+### vLLM settings (`.env`, used by `docker-compose.yml`)
+
+| Variable | Default | Description |
+|---|---|---|
+| `VLLM_IMAGE` | `vllm/vllm-openai:latest` | vLLM Docker image |
+| `VLLM_CMD_PREFIX` | — | Command prefix (leave empty for images with `vllm serve` entrypoint) |
+| `VLLM_MAX_MODEL_LEN` | `200000` | Maximum context length |
+| `VLLM_GPU_MEM_UTIL` | `0.80` | GPU memory utilization |
+| `VLLM_MAX_NUM_SEQS` | `2` | Maximum concurrent sequences |
+| `VLLM_EXTRA_ARGS` | — | Additional vLLM arguments |
+
+> **Note:** `VLLM_MAX_NUM_SEQS=4` caused unexplained issues in testing. If you need more concurrency, use `8` instead.
+
+### Qwen3.5-27B-FP8 recommended settings
+
+See `envs/qwen3.5-27b-fp8.env` for the full configuration. Key vLLM flags:
+
+```
+--enforce-eager                    # Required for stability
+--language-model-only              # Text-only (skip vision components)
+--tool-call-parser qwen3_coder     # Tool call parsing
+--reasoning-parser qwen3           # Thinking tag parsing
+--enable-prefix-caching            # Fast TTFT
+```
+
+## Operating Modes
+
+### Rewrite mode (`PASSTHROUGH_SYSTEM_PROMPT=false`)
+
+Replaces Claude Code's 61K-character system prompt with lightweight phase-specific prompts defined in `app/prompts/phases/playbook.md`. Controls the development workflow through planning → implementation → verification phases.
+
+Best for: smaller models (27B class), stable development output, fewer retries.
+
+### Passthrough mode (`PASSTHROUGH_SYSTEM_PROMPT=true`)
+
+Keeps Claude Code's original system prompt intact. The proxy only adds minimal corrections (thinking instructions, working directory guidance) and handles thinking/retry logic.
+
+Best for: larger models, full Claude Code feature access (sub-agents, compaction, autonomous judgment).
 
 ## Project Structure
 
@@ -125,38 +181,60 @@ claude-local-proxy/
 ├── app/
 │   ├── main.py                  # FastAPI application
 │   ├── config.py                # Environment-based configuration
+│   ├── pipeline.py              # Pipeline/filter pattern orchestration
 │   ├── models/
 │   │   ├── claude.py            # Claude API schema definitions
 │   │   └── openai.py            # OpenAI API schema definitions
 │   ├── routers/
-│   │   └── messages.py          # API endpoints, streaming, tool parameter correction
+│   │   └── messages.py          # Streaming, retry logic
 │   ├── services/
-│   │   ├── converter.py         # Claude <-> OpenAI format conversion
+│   │   ├── converter.py         # Claude ↔ OpenAI format conversion
 │   │   └── vllm_client.py       # Async HTTP client for vLLM
-│   └── prompts/
-│       └── behavior_instructions.py  # Behavior control prompts for local LLMs
+│   ├── filters/
+│   │   ├── request.py           # Request transformation filter chain
+│   │   ├── response.py          # Response validation filters
+│   │   └── tool.py              # Tool call safety checks
+│   ├── prompts/
+│   │   ├── phase_config.py      # playbook.md parser, phase settings
+│   │   ├── behavior_instructions.py  # Behavior control prompts
+│   │   ├── phases/
+│   │   │   └── playbook.md      # Phase definitions (Markdown)
+│   │   └── plugins/
+│   │       ├── thinking_only_handler.py  # Thinking-only retry
+│   │       ├── stall_detector.py         # Stall detection
+│   │       ├── completion_verifier.py    # Completion verification
+│   │       └── git_safety.py             # Git safety checks
+│   └── tools/
+│       └── tool_schemas.py      # Deferred tool schema registry
+├── envs/
+│   └── qwen3.5-27b-fp8.env     # Model-specific env file
+├── scripts/
+│   └── claude-local.sh          # Claude Code launcher wrapper
 ├── docker-compose.yml           # vLLM container definition
-├── run.py                       # Startup script
+├── run.py                       # Proxy startup script
 ├── requirements.txt             # Python dependencies
 └── .env.example                 # Environment variable template
 ```
 
-## Tested Model
+## Tested Models
 
-- **NVIDIA Nemotron-3-Nano-30B-A3B-FP8** - MoE model (30B total, 3B active parameters) with native 1M token context. Optimized for agent AI workloads on NVIDIA hardware.
-
-Other OpenAI-compatible models served by vLLM may also work, but tool calling stability will vary.
+| Model | Parameters | Status | Notes |
+|-------|-----------|--------|-------|
+| **Qwen3.5-27B-FP8** | 27B dense | Recommended | SWE-bench 72.4, ~7 tok/s on DGX Spark, stable tool calling |
+| Qwen3-Coder-Next-FP8 | 80B MoE / 3B active | Not recommended | Error loops, step skipping |
+| Nemotron-3-Nano-30B-A3B-FP8 | 30B / 3B active | Legacy | Limited agent capability |
 
 ## Known Limitations
 
-- Thinking tokens can consume excessive output budget, sometimes truncating the actual response
-- Sub-agent (Explore, etc.) quality is limited by the local model's capability
-- Token counting uses `cl100k_base` tokenizer (GPT-4), which has ~5-10% variance from the actual model's tokenizer
+- Generation speed is ~7 tok/s on DGX Spark — thinking-heavy operations take minutes
+- Sub-agent quality depends on the local model's capability
+- Token counting uses `cl100k_base` tokenizer (approximate, not exact match to model tokenizer)
+- Rewrite mode limits some Claude Code features (sub-agents, context management)
+
+## Disclaimer
+
+**Note:** This repository is a personal experimental project and has not been thoroughly tested. Use at your own risk.
 
 ## License
 
 MIT
-
-## Disclaimer
-
-This is an experimental project. Claude Code CLI specifications and vLLM behavior may change at any time. Use at your own risk.

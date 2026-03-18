@@ -1,12 +1,13 @@
 """Claude API schema definitions."""
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 
-# Content block types
+# Content block types — extra="allow" for forward compatibility (e.g. cache_control)
 class TextContent(BaseModel):
     """Text content block."""
+    model_config = ConfigDict(extra="allow")
 
     type: Literal["text"] = "text"
     text: str
@@ -22,6 +23,7 @@ class ImageSource(BaseModel):
 
 class ImageContent(BaseModel):
     """Image content block."""
+    model_config = ConfigDict(extra="allow")
 
     type: Literal["image"] = "image"
     source: ImageSource
@@ -29,6 +31,7 @@ class ImageContent(BaseModel):
 
 class ThinkingContent(BaseModel):
     """Thinking content block (extended thinking)."""
+    model_config = ConfigDict(extra="allow")
 
     type: Literal["thinking"] = "thinking"
     thinking: str
@@ -36,6 +39,7 @@ class ThinkingContent(BaseModel):
 
 class ToolUseContent(BaseModel):
     """Tool use content block (from assistant)."""
+    model_config = ConfigDict(extra="allow")
 
     type: Literal["tool_use"] = "tool_use"
     id: str
@@ -45,14 +49,17 @@ class ToolUseContent(BaseModel):
 
 class ToolResultContent(BaseModel):
     """Tool result content block (from user)."""
+    model_config = ConfigDict(extra="allow")
 
     type: Literal["tool_result"] = "tool_result"
     tool_use_id: str
-    content: str | list[TextContent | ImageContent]
+    content: str | list[dict[str, Any]] = ""
     is_error: bool = False
 
 
-ContentBlock = TextContent | ImageContent | ThinkingContent | ToolUseContent | ToolResultContent
+# ContentBlock accepts any dict as fallback for forward compatibility
+# with new Claude API types (e.g. tool_reference, document, etc.)
+ContentBlock = TextContent | ImageContent | ThinkingContent | ToolUseContent | ToolResultContent | dict[str, Any]
 
 
 # Message types
@@ -65,10 +72,13 @@ class ClaudeMessage(BaseModel):
 
 class ToolDefinition(BaseModel):
     """Tool definition for Claude."""
+    model_config = ConfigDict(extra="allow")
 
     name: str
-    description: str
-    input_schema: dict[str, Any]
+    description: str = ""
+    input_schema: dict[str, Any] = Field(default_factory=dict)
+    type: str = "custom"
+    defer_loading: bool | None = None
 
 
 # Request
