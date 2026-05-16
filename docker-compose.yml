@@ -10,12 +10,37 @@ services:
     volumes:
       - huggingface_cache:/root/.cache/huggingface
       - ~/.cache/huggingface/token:/root/.cache/huggingface/token:ro
+      - ./vllm-plugins:/reasoning_parser:ro
+      # ours custom AttentionBackend (mounted read-only). PYTHONPATH=/opt
+      # makes `import vllm_compressed.backend` resolve from /opt/vllm_compressed.
+      - ${OURS_SOURCE_DIR:-/home/yhino/workspace/CaistsAI/analyze-llm/experiments/06_vllm_compressed_kv/vllm_compressed}:/opt/vllm_compressed:ro
+      - ${OURS_CENTROID_FILE:-/home/yhino/workspace/CaistsAI/analyze-llm/outputs/analysis/knowledge_separated/C18a_centroids_top10k.pt}:/opt/vllm_compressed_data/C18a_centroids_top10k.pt:ro
+      # /opt/sitecustomize.py is auto-imported by every Python interpreter on
+      # this PYTHONPATH (including vLLM's spawned EngineCore worker) — that's
+      # how the CompressedKV backend gets registered in subprocess workers.
+      - ${OURS_SITECUSTOMIZE_FILE:-/home/yhino/workspace/CaistsAI/analyze-llm/experiments/06_vllm_compressed_kv/vllm_compressed/sitecustomize.py}:/opt/sitecustomize.py:ro
     environment:
       - HUGGING_FACE_HUB_TOKEN=${HF_TOKEN:-}
       - HF_TOKEN=${HF_TOKEN:-}
+      - VLLM_USE_FLASHINFER_MOE_FP4=${VLLM_USE_FLASHINFER_MOE_FP4:-0}
+      - VLLM_USE_FLASHINFER_MOE_FP8=${VLLM_USE_FLASHINFER_MOE_FP8:-0}
+      - VLLM_FLASHINFER_MOE_BACKEND=${VLLM_FLASHINFER_MOE_BACKEND:-latency}
+      # ours backend env (no-op when --attention-backend is not vllm_compressed.*)
+      - PYTHONPATH=/opt:${PYTHONPATH:-}
+      - OURS_USE_TOPK=${OURS_USE_TOPK:-}
+      - OURS_TOPK_RATIO=${OURS_TOPK_RATIO:-}
+      - OURS_TOPK_MIN=${OURS_TOPK_MIN:-}
+      - OURS_TOPK_MODE=${OURS_TOPK_MODE:-}
+      - OURS_DYNAMIC=${OURS_DYNAMIC:-}
+      - OURS_SLIDING_WINDOW=${OURS_SLIDING_WINDOW:-}
     dns:
       - 8.8.8.8
       - 8.8.4.4
+    # ours envs override the image entrypoint via VLLM_ENTRYPOINT so that the
+    # CompressedKV backend gets registered before vLLM CLI dispatch. The
+    # baseline env leaves the variable unset and inherits the image default
+    # ("vllm serve").
+    entrypoint: ${VLLM_ENTRYPOINT:-vllm serve}
     command: >
       ${VLLM_CMD_PREFIX:-}
       ${DEFAULT_VLLM_MODEL}
